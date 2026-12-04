@@ -13,8 +13,54 @@ from phoson_cli.model_selector import (
 
 
 @pytest.mark.asyncio
-async def test_list_available_models_openrouter_prioritizes_current() -> None:
+async def test_list_available_models_openrouter_prioritizes_current(
+    monkeypatch,
+) -> None:
+    """The prioritization logic is ours; the vendor catalog is not.
+
+    This test used to query the live OpenRouter API, so it broke whenever
+    the remote catalog changed (models renamed or retired). Like the
+    Ollama listing test below, it now pins the catalog and verifies the
+    ordering/override behavior deterministically.
+    """
     config = SimpleNamespace(provider="openrouter", model="openai/gpt-4.1-mini")
+
+    class _Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "data": [
+                    {
+                        "id": "google/gemini-2.5-flash",
+                        "name": "Gemini 2.5 Flash",
+                        "context_length": 1048576,
+                        "pricing": {"prompt": "0.0000001", "completion": "0.0000004"},
+                    },
+                    {
+                        "id": "openai/gpt-4.1-mini",
+                        "name": "GPT-4.1 mini",
+                        "context_length": 1047576,
+                        "pricing": {"prompt": "0.0000004", "completion": "0.0000016"},
+                    },
+                ]
+            }
+
+    class _Client:
+        async def __aenter__(self) -> "_Client":
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def get(self, url: str, headers: dict | None = None) -> _Response:
+            assert url == "https://openrouter.ai/api/v1/models"
+            return _Response()
+
+    monkeypatch.setattr(
+        "phoson_cli.model_selector.httpx.AsyncClient", lambda timeout: _Client()
+    )
 
     models = await list_available_models(config)
 

@@ -433,3 +433,94 @@ async def test_agents_invalid_timeout_falls_back_with_note() -> None:
     out = await agents.handler({"tasks": ["read A"], "timeout": "abc"}, _agent_ctx())
     assert out.startswith("Note: invalid timeout")
     assert "summary:read A" in out
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_forwards_workspace_to_subagent_context(monkeypatch) -> None:
+    """#memory-fix: the memory tools need a resolvable project root.
+
+    Before the fix the sub-engine context carried only safe_mode,
+    bash_confirmation and plugin_ui, so a sub-agent ``memory_write``
+    failed with "memory tools require a workspace".
+    """
+    from phoson_cli.tools import subagent as subagent_module
+
+    recorded: list[dict] = []
+    original = subagent_module._subagent_context
+
+    def _recording(**kwargs):
+        recorded.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(subagent_module, "_subagent_context", _recording)
+    result = await agent.handler(
+        {"task": "read PROJECT.md"},
+        {
+            "chat": FakeSubagentChat(),
+            "available_tools": {"read_file": _ProbeTool()},
+            "default_model": "fake-demo-model",
+            "max_iterations": 2,
+            "safe_mode": False,
+            "workspace": "/parent/ws",
+            "cwd_provider": lambda: "/parent/ws",
+        },
+    )
+    assert result == "summary:read PROJECT.md"
+    assert recorded, "sub-agent context was never built"
+    assert recorded[0]["workspace"] == "/parent/ws"
+    assert recorded[0]["cwd_provider"]() == "/parent/ws"
+
+
+@pytest.mark.asyncio
+async def test_agents_tool_forwards_workspace_to_subagent_context(monkeypatch) -> None:
+    from phoson_cli.tools import subagent as subagent_module
+
+    recorded: list[dict] = []
+    original = subagent_module._subagent_context
+
+    def _recording(**kwargs):
+        recorded.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(subagent_module, "_subagent_context", _recording)
+    result = await agents.handler(
+        {"tasks": ["read PROJECT.md"]},
+        {
+            "chat": FakeSubagentChat(),
+            "available_tools": {"read_file": _ProbeTool()},
+            "default_model": "fake-demo-model",
+            "max_iterations": 2,
+            "safe_mode": False,
+            "workspace": "/parent/ws",
+            "cwd_provider": lambda: "/parent/ws",
+        },
+    )
+    assert "summary:read PROJECT.md" in result
+    assert recorded, "sub-agent context was never built"
+    assert recorded[0]["workspace"] == "/parent/ws"
+
+
+def test_subagent_context_carries_workspace_keys() -> None:
+    from phoson_cli.tools.subagent import _subagent_context
+
+    ctx = _subagent_context(
+        safe_mode=True,
+        bash_confirmation=object(),
+        plugin_ui=None,
+        workspace="/ws",
+        cwd_provider=lambda: "/ws",
+    )
+    assert ctx.extra["workspace"] == "/ws"
+    assert ctx.extra["cwd_provider"]() == "/ws"
+    # Absent values are not injected (keeps the one-shot context lean).
+    ctx2 = _subagent_context(safe_mode=False, bash_confirmation=None, plugin_ui=None)
+    assert "workspace" not in ctx2.extra
+    assert "cwd_provider" not in ctx2.extra
+
+
+def test_agent_tool_schema_hides_workspace_injection() -> None:
+    """Injected plumbing must never leak into the model-facing schema."""
+    for tool_obj in (agent, agents):
+        properties = tool_obj.parameters.get("properties", {})
+        assert "workspace" not in properties
+        assert "cwd_provider" not in properties

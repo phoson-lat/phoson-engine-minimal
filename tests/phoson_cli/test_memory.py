@@ -65,3 +65,41 @@ def test_size_limits_atomic_replacement_and_casefolded_names(tmp_path: Path):
     with pytest.raises(ValueError):
         write_memory("some name", "x" * (MAX_MEMORY_BYTES + 1), home=tmp_path)
     assert read_memory("Some Name", home=tmp_path) == "old\n"
+
+
+def test_memory_root_respects_phoson_home(tmp_path, monkeypatch):
+    from phoson_cli.memory import memory_root
+
+    monkeypatch.setenv("PHOSON_HOME", str(tmp_path / "cfg"))
+    assert memory_root() == tmp_path / "cfg" / "memories"
+    # The explicit ``home`` parameter still means "parent of .phoson".
+    assert memory_root(home=tmp_path) == tmp_path / ".phoson" / "memories"
+    monkeypatch.delenv("PHOSON_HOME")
+    assert memory_root() == Path.home() / ".phoson" / "memories"
+
+
+def test_shared_memory_isolated_by_phoson_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHOSON_HOME", str(tmp_path / "home"))
+    write_memory("isolated", "note", scope="global")
+    assert (tmp_path / "home" / "memories" / "global" / "isolated.md").exists()
+
+
+def test_write_rejects_windows_unsafe_names(tmp_path):
+    for bad in ("CON", "Aux", "notes:v1", "a|b", "tab\there"):
+        with pytest.raises(ValueError):
+            write_memory(bad, "x", scope="global", home=tmp_path)
+
+
+def test_parse_memory_args_scope_vs_name():
+    from phoson_cli.commands import parse_memory_args
+
+    assert parse_memory_args("list", "global") == ("list", "global", "")
+    assert parse_memory_args("read", "global") == ("read", "project", "global")
+    assert parse_memory_args("read", "global note") == ("read", "global", "note")
+    assert parse_memory_args("write", "project note content") == (
+        "write",
+        "project",
+        "note content",
+    )
+    assert parse_memory_args("delete", "") == ("delete", "project", "")
+    assert parse_memory_args("LIST", "PROJECT") == ("list", "project", "")
