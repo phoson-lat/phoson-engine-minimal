@@ -1,11 +1,13 @@
 """Exercise memory tools through the assembled engine runtime."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from phoson_cli.config import PhosonConfig
 from phoson_cli.runtime import build_engine_runtime
+from phoson_llm.schemas import ToolCallEvent, ToolResultBlock
 from phoson_agent.permissions import PermissionPolicy
 from phoson_cli.session_utils import build_offload, build_summarizer
 from phoson_cli.permissions_store import build_permission_middleware
@@ -54,14 +56,54 @@ async def test_memory_tools_execute_via_runtime_and_use_injected_workspace(
         tools["memory_write"].handler({"name": "Plan", "content": "Ship it"}, context)
         == "Saved memory 'Plan' (project)."
     )
-    assert tools["memory_list"].handler({}, context) == ["plan"]
+    assert tools["memory_list"].handler({}, context) == {"names": ["plan"]}
     assert tools["memory_read"].handler({"name": "PLAN"}, context) == "Ship it\n"
     assert (
         tools["memory_delete"].handler({"name": "Plan"}, context)
         == "Deleted memory 'Plan'."
     )
-    assert tools["memory_list"].handler({}, context) == []
+    assert tools["memory_list"].handler({}, context) == {"names": []}
     await runtime.engine.chat.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project", "global"])
+async def test_memory_list_runs_through_tool_runner(tmp_path, monkeypatch, scope):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runtime = _runtime(tmp_path)
+    context = runtime.engine.context
+    context.extra["workspace"] = str(workspace)
+    tools = {tool.name: tool for tool in runtime.engine.tools}
+    runner = runtime.engine._tool_runner
+
+    async def list_names():
+        history = []
+        steps = []
+        call = ToolCallEvent(
+            index=0, tool_call_id="list", tool_name="memory_list", args={"scope": scope}
+        )
+        _ = [
+            event
+            async for event in runner.execute(
+                tool_calls=[call], history=history, steps=steps
+            )
+        ]
+        assert steps[0].error is None
+        result = history[0].content[0]
+        assert isinstance(result, ToolResultBlock)
+        assert not result.error
+        return json.loads(result.result)
+
+    try:
+        assert await list_names() == {"names": []}
+        tools["memory_write"].handler(
+            {"name": "Plan", "content": "Ship it", "scope": scope}, context
+        )
+        assert await list_names() == {"names": ["plan"]}
+    finally:
+        await runtime.engine.chat.aclose()
 
 
 @pytest.mark.asyncio

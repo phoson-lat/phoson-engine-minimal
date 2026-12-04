@@ -50,14 +50,16 @@ def memory_tools() -> list[Any]:
         scope: str = "project",
         workspace: str | None = None,
         cwd_provider: Callable[[], Any] | None = None,
-    ) -> list[str]:
+    ) -> dict[str, list[str]]:
         """List saved memory names in global or current project scope."""
-        return [
-            p.stem
-            for p in memory_api.list_memories(
-                scope, project=project_or_none(scope, workspace, cwd_provider)
-            )
-        ]
+        return {
+            "names": [
+                p.stem
+                for p in memory_api.list_memories(
+                    scope, project=project_or_none(scope, workspace, cwd_provider)
+                )
+            ]
+        }
 
     @tool(parallel_safe=True, inject=[*_RESOLVE_ORDER])
     def memory_read(
