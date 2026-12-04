@@ -88,3 +88,98 @@ async def test_revoke_project_mcp(server):
     assert (await instance._mcp_project_get({"workspace": str(workspace)}))["mcps"][0][
         "approved"
     ] is False
+
+
+# ── mcp.project.save / mcp.project.remove (alta y borrado desde la UI) ──────
+
+
+@pytest.mark.asyncio
+async def test_project_save_creates_unapproved_server(server):
+    instance, workspace = server
+    result = await instance._mcp_project_save(
+        {
+            "workspace": str(workspace),
+            "name": "nuevo",
+            "server": {
+                "transport": "stdio",
+                "command": "npx",
+                "args": ["-y", "pkg"],
+                "enabled": True,
+            },
+        }
+    )
+    assert result["ok"] is True
+    by_name = {m["name"]: m for m in result["mcps"]}
+    assert "nuevo" in by_name and "sample" in by_name  # conserva los existentes
+    entry = by_name["nuevo"]
+    assert entry["approved"] is False  # nace sin aprobar
+    assert entry["command"] == "npx"
+    assert entry["args"] == ["-y", "pkg"]
+    # Queda escrito en el .phoson/mcps.json del proyecto.
+    on_disk = json.loads((workspace / ".phoson" / "mcps.json").read_text())
+    assert on_disk["mcpServers"]["nuevo"]["command"] == "npx"
+
+
+@pytest.mark.asyncio
+async def test_project_save_never_returns_secrets(server):
+    instance, workspace = server
+    result = await instance._mcp_project_save(
+        {
+            "workspace": str(workspace),
+            "name": "con-token",
+            "server": {
+                "transport": "stdio",
+                "command": "run",
+                "env": {"TOKEN": "super-secreto"},
+            },
+        }
+    )
+    assert "super-secreto" not in json.dumps(result)
+    entry = next(m for m in result["mcps"] if m["name"] == "con-token")
+    assert entry["envKeys"] == ["TOKEN"]  # solo el nombre, nunca el valor
+
+
+@pytest.mark.asyncio
+async def test_project_save_update_preserves_existing_secrets(server):
+    instance, workspace = server
+    await instance._mcp_project_save(
+        {
+            "workspace": str(workspace),
+            "name": "svc",
+            "server": {"transport": "stdio", "command": "old", "env": {"TOKEN": "abc"}},
+        }
+    )
+    # Edición que no manda env: el valor guardado se conserva (merge_secret_map).
+    result = await instance._mcp_project_save(
+        {
+            "workspace": str(workspace),
+            "name": "svc",
+            "server": {"transport": "stdio", "command": "new"},
+        }
+    )
+    entry = next(m for m in result["mcps"] if m["name"] == "svc")
+    assert entry["command"] == "new"
+    assert entry["envKeys"] == ["TOKEN"]
+    on_disk = json.loads((workspace / ".phoson" / "mcps.json").read_text())
+    assert on_disk["mcpServers"]["svc"]["env"]["TOKEN"] == "abc"
+
+
+@pytest.mark.asyncio
+async def test_project_remove_deletes_server(server):
+    instance, workspace = server
+    result = await instance._mcp_project_remove(
+        {"workspace": str(workspace), "name": "sample"}
+    )
+    assert result["ok"] is True
+    assert all(m["name"] != "sample" for m in result["mcps"])
+    on_disk = json.loads((workspace / ".phoson" / "mcps.json").read_text())
+    assert "sample" not in on_disk["mcpServers"]
+
+
+@pytest.mark.asyncio
+async def test_project_save_requires_name(server):
+    instance, workspace = server
+    with pytest.raises(ValueError, match="vacío"):
+        await instance._mcp_project_save(
+            {"workspace": str(workspace), "name": "  ", "server": {}}
+        )
