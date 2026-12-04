@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.67.1 (2026-12-04)
+
+### Fix
+
+- **memory**: return memory names in a format accepted by the tool runner, so `memory_list` no longer fails when listing project or global memories. ([#331](https://github.com/phoson-lat/phoson-engine-minimal/pull/331))
+
 ## v0.67.0 (2026-12-04)
 
 The bridge gains the RPCs Phoson Desktop needs for its new composer controls and project screen, and memories are now scoped to the live session.
