@@ -25,6 +25,7 @@ passthroughs (``set_model``, ``load_session``, ``compact_context``,
 """
 
 import os
+import re
 import sys
 import copy
 import json
@@ -572,6 +573,9 @@ class Bridge:
         # Model catalog per provider (network) + single-flight.
         self._models_cache: dict[str, tuple[float, list]] = {}
         self._models_task: dict[str, asyncio.Task[tuple[list, str | None]]] = {}
+        # `fs.mentions`: the workspace walk is bounded but not free; cache it for
+        # `_MENTIONS_TTL` seconds so typing `@src/…` never re-walks the tree.
+        self._mention_walk: tuple[float, list[str]] | None = None
         # Last notification emitted per session: the "sign of life" the watchdog
         # checks to tell a slow engine from a frozen one.
         # When the last line of each session was WRITTEN, and how many have been
@@ -620,6 +624,7 @@ class Bridge:
             "session.delete": self._session_delete,
             "turn.run": self._turn_run,
             "turn.cancel": self._turn_cancel,
+            "shell.run": self._shell_run,
             "session.undo": self._session_undo,
             "session.rewind": self._session_rewind,
             "session.jumpCandidates": self._session_jump_candidates,
@@ -630,11 +635,13 @@ class Bridge:
             "models.list": self._models_list,
             "config.get": self._config_get,
             "config.set": self._config_set,
+            "permissions.setMode": self._permissions_set_mode,
             "auth.status": self._auth_status,
             "auth.login": self._auth_login,
             "auth.logout": self._auth_logout,
             "fs.cwd": self._fs_cwd,
             "fs.list": self._fs_list,
+            "fs.mentions": self._fs_mentions,
             "fs.setCwd": self._fs_set_cwd,
             "fs.read": self._fs_read,
             "fs.readImage": self._fs_read_image,
@@ -644,6 +651,8 @@ class Bridge:
             "mcp.project.get": self._mcp_project_get,
             "mcp.project.approve": self._mcp_project_approve,
             "mcp.project.revoke": self._mcp_project_revoke,
+            "mcp.project.save": self._mcp_project_save,
+            "mcp.project.remove": self._mcp_project_remove,
             "mcp.save": self._mcp_save,
             "mcp.remove": self._mcp_remove,
             "mcp.catalog": self._mcp_catalog,
@@ -1319,14 +1328,35 @@ class Bridge:
             "history": self._history_messages(repl) if ok else None,
         }
 
+    @staticmethod
+    def _message_prefill_text(message: Any) -> str:
+        """The raw user text of a message, for the rewind "edit" prefill.
+
+        The picker's 48-char `preview` is too short to offer "edit this
+        message" (the double-Esc flow prefills the composer with it). A user
+        message's content is the typed string, or — when attachments / `@`
+        mentions / shell context are present — a block list whose FIRST text
+        block is the typed input; the expansions follow as extra blocks and
+        are NOT part of what the user typed, so only that first block is
+        returned.
+        """
+        content = getattr(message, "content", None)
+        if isinstance(content, str):
+            return content
+        for block in content or []:
+            text = getattr(block, "text", None)
+            if isinstance(text, str):
+                return text
+        return ""
+
     async def _session_jump_candidates(self, params: dict[str, Any]) -> dict[str, Any]:
         repl = await self.sessions.get(params["sessionId"])
-        return {
-            "candidates": [
-                {"userNodeId": nid, "preview": txt}
-                for nid, txt in repl.jump_candidates()
-            ]
-        }
+        candidates: list[dict[str, Any]] = []
+        for nid, preview in repl.jump_candidates():
+            node = repl.tree.nodes.get(nid)
+            text = self._message_prefill_text(node.message) if node is not None else ""
+            candidates.append({"userNodeId": nid, "preview": preview, "text": text})
+        return {"candidates": candidates}
 
     async def _session_compact(self, params: dict[str, Any]) -> dict[str, Any]:
         repl = await self.sessions.get(params["sessionId"])
@@ -1613,6 +1643,24 @@ class Bridge:
         self._invalidate_models()
         return {"ok": True, "provider": provider, "removed": removed}
 
+    def _permission_mode(self, session_id: str) -> str:
+        """Visible permission mode of a session: `ask` / `auto` / `yolo`.
+
+        Same reading as the Shift+Tab chip in the full-screen TUI (see
+        ``phoson_cli.fullscreen.header_model.permission_mode``): `yolo` while the
+        session flag is on; otherwise `ask` when the durable policy gates `bash`
+        explicitly and `auto` in any other case. The policy file is re-read on
+        every call (small JSON): the picker must reflect changes made elsewhere
+        (the CLI's ``/permissions``, another window).
+        """
+        from phoson_cli.permissions_store import LEVEL_ASK, load_policy
+
+        cfg = self.sessions.config_for(session_id)
+        if bool(getattr(cfg, "yolo", False)):
+            return "yolo"
+        policy = load_policy()
+        return "ask" if policy.levels.get("bash") == LEVEL_ASK else "auto"
+
     async def _config_get(self, params: dict[str, Any]) -> dict[str, Any]:
         """Effective config for the panel. Secrets are NEVER sent: only their
         source (`file`/`env`/`default`) and whether they are present."""
@@ -1629,6 +1677,7 @@ class Bridge:
             "model": cfg.model,
             "subagentModel": cfg.subagent_model,
             "reasoningEffort": cfg.reasoning_effort,
+            "permissionMode": self._permission_mode(str(params.get("sessionId") or "")),
             "theme": cfg.theme,
             "safeMode": cfg.safe_mode,
             "notifyOnCompletion": cfg.notify_on_completion,
@@ -1697,6 +1746,152 @@ class Bridge:
         self._invalidate_models()
         return {"ok": True, "path": str(path), "config": await self._config_get(params)}
 
+    #: The three visible permission modes (the Shift+Tab cycle of the TUI).
+    _PERMISSION_MODES = ("ask", "auto", "yolo")
+
+    async def _permissions_set_mode(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Switch the session's permission mode (`ask` / `auto` / `yolo`).
+
+        Mirrors ``cycle_permission_mode`` (Shift+Tab) of the full-screen TUI:
+
+        - `ask` / `auto` are the **durable** per-tool policy
+          (`~/.phoson/permissions.json`): `ask` gates `bash` explicitly, `auto`
+          sets the global `"*": "allow"` wildcard (per-tool rules still win).
+        - `yolo` is the **session** flag on top of the policy: nothing asks at
+          all (deny rules still block) and it is never written to disk.
+
+        Works before the engine is built too (onboarding): the flag lands on the
+        reserved config and the policy on disk, so the first `turn.run` starts
+        with them already applied.
+        """
+        session_id = str(params.get("sessionId") or "")
+        mode = str(params.get("mode") or "")
+        if mode not in self._PERMISSION_MODES:
+            raise ValueError(f"permission mode desconocido: {mode!r}")
+
+        from phoson_cli.permissions_store import (
+            LEVEL_ASK,
+            set_level,
+            load_policy,
+            save_policy,
+            set_auto_mode,
+        )
+
+        cfg = self.sessions.config_for(session_id)
+        repl = self.sessions.repl_if_built(session_id)
+        controller = repl.controller if repl is not None else None
+
+        if mode == "yolo":
+            # Only the live flag: the durable policy is left untouched, exactly
+            # like `/yolo on` in the CLI. `set_yolo` also updates the gate and
+            # bash's `safe_mode`; before the build, the config copy carries it.
+            if controller is not None:
+                controller.set_yolo(True)
+            else:
+                cfg.yolo = True
+        else:
+            policy = load_policy()
+            if mode == "auto":
+                set_auto_mode(policy, True)
+                set_level(policy, "bash", "allow")
+            else:  # "ask"
+                set_auto_mode(policy, False)
+                set_level(policy, "bash", LEVEL_ASK)
+            save_policy(policy)
+            if controller is not None:
+                controller.set_yolo(False)
+                # Reload the file into the live middleware: without it the gate
+                # would keep enforcing the policy loaded at startup.
+                controller.refresh_permission_policy()
+            else:
+                cfg.yolo = False
+
+        return {
+            "ok": True,
+            "mode": mode,
+            "permissionMode": self._permission_mode(session_id),
+        }
+
+    # ── Shell commands (`!`) ──────────────────────────────────────────────
+
+    async def _shell_run(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Run a ``!``-prefixed shell command from the composer (T-12, as the CLI).
+
+        Mirrors ``FullScreenCommandHost.run_bash_line``: the command is gated
+        by the same bash permission policy the agent's bash tool uses
+        (allow → run, ask → the confirmation card, deny → refused) and the
+        output is queued on the controller (``add_shell_context``) so the
+        model receives it with the NEXT message. The result also goes back in
+        the RPC response so the UI renders its own card.
+        """
+        session_id = str(params.get("sessionId") or "")
+        command = str(params.get("command") or "").strip()
+        if not command:
+            raise ValueError("comando de shell vacío")
+
+        repl = await self.sessions.get(session_id)
+        controller = repl.controller
+
+        from phoson_cli.tools.bash import _run_bash
+        from phoson_cli.permissions_store import LEVEL_ASK, LEVEL_DENY, load_policy
+
+        decision = load_policy().check("bash", command)
+        if decision == LEVEL_DENY:
+            return {
+                "ok": False,
+                "command": command,
+                "output": "",
+                "error": "denied by permissions policy",
+            }
+        if decision == LEVEL_ASK:
+            # The session's own confirmation service: the same `confirm.request`
+            # card the agent's bash tool pops ("Always" persists the pattern).
+            confirmation = getattr(controller, "confirmation", None)
+            if confirmation is None:
+                return {
+                    "ok": False,
+                    "command": command,
+                    "output": "",
+                    "error": "confirmation service unavailable",
+                }
+            card = getattr(confirmation, "confirm_bash_command", None)
+            if card is not None:
+                allowed = await card(
+                    command, on_always=controller.remember_bash_pattern
+                )
+            else:
+                allowed = await confirmation.confirm_bash(command)
+            if not allowed:
+                return {
+                    "ok": False,
+                    "command": command,
+                    "output": "",
+                    "error": "denied by the user",
+                }
+
+        started = time.monotonic()
+        result = await _run_bash(command)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        # Same error detection as the TUI's bash card: only hard failures
+        # (timeout / spawn) mark the card as errored, not a non-zero exit.
+        stripped = result.strip()
+        error = (
+            stripped
+            if (
+                re.fullmatch(r"Command timed out after \d+s", stripped, re.IGNORECASE)
+                or re.fullmatch(r"Failed to spawn shell: .+", stripped, re.DOTALL)
+            )
+            else None
+        )
+        controller.add_shell_context(command, result, error=error)
+        return {
+            "ok": True,
+            "command": command,
+            "output": result,
+            "error": error,
+            "durationMs": duration_ms,
+        }
+
     # ── File explorer (workspace) ─────────────────────────────────────────
     #: Noisy directories the explorer skips.
     _NOISE_DIRS = {
@@ -1712,6 +1907,80 @@ class Bridge:
     async def _fs_cwd(self, _params: dict[str, Any]) -> dict[str, Any]:
         """The sidecar's working directory (the one the tools see)."""
         return {"cwd": os.getcwd()}
+
+    #: `fs.mentions`: walk cache TTL and the candidate limit bounds.
+    _MENTIONS_TTL = 10.0
+    _MENTIONS_DEFAULT_LIMIT = 30
+    _MENTIONS_MAX_LIMIT = 100
+
+    @staticmethod
+    def _rank_mention(path: str, query: str) -> int | None:
+        """Rank of a candidate for *query* (lower is better); None = no match.
+
+        Prefix > substring > subsequence, mirroring the fuzzy intent of the
+        TUI's `@` completer without pulling prompt_toolkit into the sidecar.
+        """
+        if not query:
+            return 0
+        p = path.lower()
+        q = query.lower()
+        if p.startswith(q):
+            return 0
+        if q in p:
+            return 1
+        it = iter(p)
+        if all(ch in it for ch in q):
+            return 2
+        return None
+
+    async def _fs_mentions(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Candidates for the composer's `@` mentions (workspace walk).
+
+        Same source as the TUI's `@` completer: :func:`iter_candidate_paths`
+        (bounded depth/entry walk of the sidecar's cwd — the workspace root
+        against which `expand_file_mentions` resolves relative mentions when
+        the turn is sent). The walk is cached for `_MENTIONS_TTL` seconds and
+        the query is filtered here (prefix > substring > subsequence), so a
+        keystroke never walks the tree. `sessionId` is accepted only for
+        workspace routing; the walk is per sidecar, not per session.
+        """
+        query = str(params.get("query") or "").strip()
+        try:
+            limit = int(params.get("limit") or self._MENTIONS_DEFAULT_LIMIT)
+        except (TypeError, ValueError):
+            limit = self._MENTIONS_DEFAULT_LIMIT
+        limit = max(1, min(limit, self._MENTIONS_MAX_LIMIT))
+
+        now = time.monotonic()
+        cached = self._mention_walk
+        if cached is None or now - cached[0] >= self._MENTIONS_TTL:
+            from phoson_cli.file_mentions import iter_candidate_paths
+
+            paths = await asyncio.to_thread(
+                lambda: list(iter_candidate_paths(Path.cwd()))
+            )
+            cached = (now, paths)
+            self._mention_walk = cached
+
+        ranked: list[tuple[int, int, str]] = []
+        for path in cached[1]:
+            rank = self._rank_mention(path, query)
+            if rank is not None:
+                ranked.append((rank, len(path), path))
+        ranked.sort()
+
+        root = Path.cwd()
+        candidates: list[dict[str, Any]] = []
+        for _rank, _length, path in ranked[:limit]:
+            is_dir = path.endswith("/")
+            size: int | None = None
+            if not is_dir:
+                try:
+                    size = (root / path).stat().st_size
+                except OSError:
+                    size = None
+            candidates.append({"path": path, "dir": is_dir, "size": size})
+        return {"cwd": str(root), "candidates": candidates}
 
     async def _fs_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """List a directory for the explorer.
@@ -2122,6 +2391,96 @@ class Bridge:
 
     async def _mcp_project_revoke(self, params: dict[str, Any]) -> dict[str, Any]:
         return await self._mcp_project_change(params, False)
+
+    async def _mcp_project_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Create or update a server in the project's `.phoson/mcps.json`.
+
+        Workspace-scoped (same contract as `mcp.project.get`): no session is
+        needed. The spec follows the global `mcp.save` merge/clean rules (an
+        empty `env`/`headers` value keeps what is stored; `clean_spec` drops
+        empty fields and sanitizes the transport). The server lands **untrusted**:
+        it shows in the list, and the engine only loads it after
+        `mcp.project.approve` and the next engine build (project MCPs are read at
+        plugin init, like approval — no hot reload here).
+        """
+        workspace = self._memory_workspace(params)
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise ValueError("el nombre del servidor no puede estar vacío")
+        incoming = params.get("server") or {}
+
+        config_path = self._project_mcp_path(workspace)
+        data: dict[str, Any] = {"mcpServers": {}}
+        if config_path.exists():
+            try:
+                loaded = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"no se pudo leer la configuración MCP del proyecto: {exc}"
+                ) from exc
+
+        servers = dict(self._mcp_servers(data))
+        spec = dict(servers.get(name) or {})
+        for key in ("transport", "command", "url"):
+            if key in incoming:
+                spec[key] = incoming[key]
+        if "args" in incoming:
+            spec["args"] = [a for a in incoming["args"] if str(a) != ""]
+        if "enabled" in incoming:
+            spec["enabled"] = bool(incoming["enabled"])
+        for key, remove_key in (("env", "envRemove"), ("headers", "headersRemove")):
+            merge_secret_map(spec, incoming, key, remove_key)
+        clean_spec(spec)
+
+        servers[name] = spec
+        data["mcpServers"] = servers
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        entries, _ = self._project_mcp_state(workspace)
+        return {"ok": True, "path": str(config_path), "mcps": entries}
+
+    async def _mcp_project_remove(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Delete a server from the project's `.phoson/mcps.json` (and its trust).
+
+        Removing the config also drops the approval grant, so no orphaned trust
+        entry lingers for a server that no longer exists.
+        """
+        workspace = self._memory_workspace(params)
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise ValueError("name requerido")
+
+        config_path = self._project_mcp_path(workspace)
+        data: dict[str, Any] = {"mcpServers": {}}
+        if config_path.exists():
+            try:
+                loaded = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, json.JSONDecodeError):
+                data = {"mcpServers": {}}
+        servers = dict(self._mcp_servers(data))
+        servers.pop(name, None)
+        data["mcpServers"] = servers
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+        # Clean the trust grant too (best-effort: removing the config is the
+        # point; a stale grant for a missing server is harmless either way).
+        try:
+            from phoson_plugin_mcp._plugin import revoke_project_mcp
+
+            revoke_project_mcp(workspace, name)
+        except Exception:  # noqa: BLE001 — plugin optional; removal still succeeds
+            pass
+        entries, _ = self._project_mcp_state(workspace)
+        return {"ok": True, "path": str(config_path), "mcps": entries}
 
     async def _mcp_get(self, params: dict[str, Any]) -> dict[str, Any]:
         repl = await self.sessions.get(params["sessionId"])
