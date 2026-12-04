@@ -11,14 +11,14 @@ def test_memory_tools_scopes_and_crud(tmp_path, monkeypatch):
     workspace = str(tmp_path / "workspace")
     Path(workspace).mkdir()
 
-    assert tools["memory_list"].handler({}, {"workspace": workspace}) == []
+    assert tools["memory_list"].handler({}, {"workspace": workspace}) == {"names": []}
     other_workspace = tmp_path / "other"
     other_workspace.mkdir()
     tools["memory_write"].handler(
         {"name": "note", "content": "other project"},
         {"workspace": str(other_workspace)},
     )
-    assert tools["memory_list"].handler({}, {"workspace": workspace}) == []
+    assert tools["memory_list"].handler({}, {"workspace": workspace}) == {"names": []}
     tools["memory_write"].handler(
         {"name": "note", "content": "remember this"}, {"workspace": workspace}
     )
@@ -32,7 +32,9 @@ def test_memory_tools_scopes_and_crud(tmp_path, monkeypatch):
         tools["memory_read"].handler({"name": "note"}, {"workspace": workspace})
         == "remember this\n"
     )
-    assert tools["memory_list"].handler({}, {"workspace": workspace}) == ["note"]
+    assert tools["memory_list"].handler({}, {"workspace": workspace}) == {
+        "names": ["note"]
+    }
     assert (
         tools["memory_read"].handler(
             {"name": "note", "scope": "global"}, {"workspace": workspace}
@@ -40,7 +42,7 @@ def test_memory_tools_scopes_and_crud(tmp_path, monkeypatch):
         == "Memory not found."
     )
     tools["memory_delete"].handler({"name": "note"}, {"workspace": workspace})
-    assert tools["memory_list"].handler({}, {"workspace": workspace}) == []
+    assert tools["memory_list"].handler({}, {"workspace": workspace}) == {"names": []}
 
 
 def test_memory_rejects_secrets_and_path_traversal(tmp_path, monkeypatch):
@@ -73,7 +75,7 @@ def test_provider_wins_over_stale_workspace_snapshot(tmp_path, monkeypatch):
     # The provider wins: the note landed in the fresh project, not the stale one.
     assert tools["memory_list"].handler(
         {}, {"workspace": str(stale), "cwd_provider": lambda: str(fresh)}
-    ) == ["note"]
+    ) == {"names": ["note"]}
     assert (
         tools["memory_read"].handler(
             {"name": "note"},
@@ -82,7 +84,7 @@ def test_provider_wins_over_stale_workspace_snapshot(tmp_path, monkeypatch):
         == "from the fresh session\n"
     )
     # With no provider the stale snapshot is all there is — and it is empty.
-    assert tools["memory_list"].handler({}, {"workspace": str(stale)}) == []
+    assert tools["memory_list"].handler({}, {"workspace": str(stale)}) == {"names": []}
     assert (
         tools["memory_read"].handler({"name": "note"}, {"workspace": str(stale)})
         == "Memory not found."
@@ -102,7 +104,9 @@ def test_broken_provider_falls_back_to_workspace(tmp_path, monkeypatch):
         {"name": "note", "content": "fallback works"},
         {"workspace": str(workspace), "cwd_provider": _boom},
     )
-    assert tools["memory_list"].handler({}, {"workspace": str(workspace)}) == ["note"]
+    assert tools["memory_list"].handler({}, {"workspace": str(workspace)}) == {
+        "names": ["note"]
+    }
 
 
 def test_corrupt_memory_reads_as_message_not_crash(tmp_path, monkeypatch):
@@ -136,6 +140,6 @@ def test_windows_reserved_and_illegal_names_rejected(tmp_path, monkeypatch):
     tools["memory_write"].handler(
         {"name": "normal note", "content": "ok"}, {"workspace": str(workspace)}
     )
-    assert tools["memory_list"].handler({}, {"workspace": str(workspace)}) == [
-        "normal note"
-    ]
+    assert tools["memory_list"].handler({}, {"workspace": str(workspace)}) == {
+        "names": ["normal note"]
+    }
