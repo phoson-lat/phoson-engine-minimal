@@ -126,9 +126,7 @@ async def test_set_ask_turns_yolo_off_without_touching_it_persistently(bridge):
 @pytest.mark.asyncio
 async def test_unknown_mode_raises(bridge):
     with pytest.raises(ValueError, match="desconocido"):
-        await bridge.bridge._permissions_set_mode(
-            {"sessionId": "s1", "mode": "turbo"}
-        )
+        await bridge.bridge._permissions_set_mode({"sessionId": "s1", "mode": "turbo"})
 
 
 @pytest.mark.asyncio
