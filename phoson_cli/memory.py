@@ -34,7 +34,18 @@ def _reject_sensitive_content(content: str) -> None:
 
 
 def memory_root(home: Path | None = None) -> Path:
-    return (home or Path.home()) / ".phoson" / "memories"
+    """Base directory for memories.
+
+    ``home`` (when given) is the parent of ``.phoson``. Otherwise the
+    ``PHOSON_HOME`` environment variable wins, following the same
+    convention as the rest of the CLI (``browser``, ``extras``, ``bash``
+    tasks, updater, bridge, auth): it names the ``.phoson`` directory
+    itself. Falling back to ``Path.home()`` keeps the default layout.
+    """
+    if home is not None:
+        return home / ".phoson" / "memories"
+    base = Path(os.environ.get("PHOSON_HOME", "~/.phoson")).expanduser()
+    return base / "memories"
 
 
 def project_id(project: Path | None = None) -> str:
@@ -44,17 +55,39 @@ def project_id(project: Path | None = None) -> str:
     return f"{slug}-{digest}"
 
 
+#: Characters NTFS rejects; a memory name carrying one of them would only
+#: fail later with an opaque OSError (the CLI ships Windows binaries).
+_WINDOWS_ILLEGAL = set('<>:"|?*')
+
+#: Windows device names are reserved with *any* extension ("aux.md" too).
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def _safe_name(name: str) -> str:
     name = name.strip()
     if name.lower().endswith(".md"):
         name = name[:-3]
-    if (
-        not name
-        or name in {".", ".."}
-        or name.startswith(".")
-        or any(char in name for char in ("/", "\\", "\x00"))
-    ):
+    if not name or name in {".", ".."} or name.startswith("."):
         raise ValueError("Memory name must not contain path separators or be empty.")
+    if any(
+        char in "/\\" or char in _WINDOWS_ILLEGAL or ord(char) < 32 or ord(char) == 127
+        for char in name
+    ):
+        raise ValueError(
+            "Memory name must not contain path separators, Windows-illegal "
+            "characters or control characters."
+        )
+    if name.upper() in _WINDOWS_RESERVED:
+        raise ValueError("Memory name is reserved by Windows.")
     return name.casefold() + ".md"
 
 

@@ -93,6 +93,8 @@ def _subagent_context(
     safe_mode: bool,
     bash_confirmation: Any,
     plugin_ui: Any,
+    workspace: str | None = None,
+    cwd_provider: Any = None,
 ) -> AgentContext:
     """Fresh :class:`AgentContext` for a sub-agent engine (#174/F-01).
 
@@ -105,6 +107,10 @@ def _subagent_context(
       set (the old ``# noqa: ARG001 — propagated via context`` claim was
       false).
     - ``plugin_ui`` — so plugin tools inside a sub-agent work.
+    - ``workspace`` / ``cwd_provider`` — the memory tools (and anything
+      else scoped to the project root) read the parent's session cwd;
+      without them a sub-agent ``memory_write`` failed with
+      "memory tools require a workspace" while the parent worked.
 
     The sub-agent *parameters* (``chat``, ``available_tools``, ...) are
     deliberately NOT forwarded: nested sub-agents are **not supported by
@@ -117,6 +123,10 @@ def _subagent_context(
     ctx.extra["bash_confirmation"] = bash_confirmation
     if plugin_ui is not None:
         ctx.extra["plugin_ui"] = plugin_ui
+    if workspace is not None:
+        ctx.extra["workspace"] = workspace
+    if cwd_provider is not None:
+        ctx.extra["cwd_provider"] = cwd_provider
     return ctx
 
 
@@ -475,6 +485,8 @@ async def _run_one_subagent(
     safe_mode: bool = False,
     bash_confirmation: Any = None,
     plugin_ui: Any = None,
+    workspace: str | None = None,
+    cwd_provider: Any = None,
     on_update: Callable[[], None] | None = None,
 ) -> tuple[str, str | None]:
     """Run a single sub-agent; return ``(final_content, fallback_used)``.
@@ -509,6 +521,8 @@ async def _run_one_subagent(
                 safe_mode=safe_mode,
                 bash_confirmation=bash_confirmation,
                 plugin_ui=plugin_ui,
+                workspace=workspace,
+                cwd_provider=cwd_provider,
             ),
             max_iterations=max_iterations,
         )
@@ -607,6 +621,11 @@ _AGENT_INJECT = [
     "safe_mode",
     "subagent_timeout_seconds",
     "on_subagent_progress",
+    # Project-scope tools (memory) resolve their root from the parent's
+    # session cwd: the provider wins over the snapshot so a loaded/moved
+    # session never scopes a sub-agent's memories to the previous project.
+    "cwd_provider",
+    "workspace",
     # #174/F-01: the parent's middleware gate (permission, at minimum) is
     # handed to each sub-engine so a `deny`-level tool is refused from a
     # sub-agent exactly as it is from the parent, and the runtime
@@ -727,6 +746,8 @@ async def agent(
     middlewares: list[AgentMiddleware] | None = None,
     bash_confirmation: Any = None,
     plugin_ui: Any = None,
+    workspace: str | None = None,
+    cwd_provider: Any = None,
     task_manager: TaskManager | None = None,
 ) -> str:
     """Delegate a self-contained task to a fresh sub-agent (clean context).
@@ -772,6 +793,8 @@ async def agent(
                 safe_mode=safe_mode,
                 bash_confirmation=bash_confirmation,
                 plugin_ui=plugin_ui,
+                workspace=workspace,
+                cwd_provider=cwd_provider,
             ),
             model=model or default_model,
             timeout_note=timeout_note,
@@ -799,6 +822,8 @@ async def agent(
             safe_mode=safe_mode,
             bash_confirmation=bash_confirmation,
             plugin_ui=plugin_ui,
+            workspace=workspace,
+            cwd_provider=cwd_provider,
         )
     finally:
         _progress_notify(on_subagent_progress, None)
@@ -829,6 +854,8 @@ async def agents(
     middlewares: list[AgentMiddleware] | None = None,
     bash_confirmation: Any = None,
     plugin_ui: Any = None,
+    workspace: str | None = None,
+    cwd_provider: Any = None,
     task_manager: TaskManager | None = None,
 ) -> str:
     """Delegate several independent tasks to parallel sub-agents.
@@ -878,6 +905,8 @@ async def agents(
                 safe_mode=safe_mode,
                 bash_confirmation=bash_confirmation,
                 plugin_ui=plugin_ui,
+                workspace=workspace,
+                cwd_provider=cwd_provider,
             ),
             model=effective_model,
             timeout_note=timeout_note,
@@ -913,6 +942,8 @@ async def agents(
                         safe_mode=safe_mode,
                         bash_confirmation=bash_confirmation,
                         plugin_ui=plugin_ui,
+                        workspace=workspace,
+                        cwd_provider=cwd_provider,
                     ),
                     max_iterations=max_iterations,
                 )

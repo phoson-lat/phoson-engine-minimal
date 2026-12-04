@@ -337,6 +337,21 @@ THEME_SUBCOMMANDS: tuple[str, ...] = ("list", "accent", "new", "reload", "export
 _THEME_SUBCOMMANDS = THEME_SUBCOMMANDS
 
 
+def parse_memory_args(action: str, tail: str) -> tuple[str, str, str]:
+    """Split ``/memory`` arguments into ``(action, scope, remainder)``.
+
+    The scope token is consumed only when it cannot be the name itself:
+    ``/memory list global`` selects the global scope, but
+    ``/memory read global`` reads a memory literally named ``global``
+    from the project scope (there is no name left to consume it with).
+    """
+    action = action.lower()
+    first, _, rest = tail.partition(" ")
+    if first.lower() in ("global", "project") and (action == "list" or rest.strip()):
+        return action, first.lower(), rest
+    return action, "project", tail
+
+
 class CommandHandler:
     """Handles execution of CLI slash commands.
 
@@ -1771,53 +1786,30 @@ class CommandHandler:
 
         r = self._r
         parts = cmd.args.split(maxsplit=1)
-        action = parts[0].lower() if parts else "list"
+        raw_action = parts[0].lower() if parts else "list"
         tail = parts[1] if len(parts) > 1 else ""
-        scope = "project"
-        if tail.split(maxsplit=1) and tail.split(maxsplit=1)[0].lower() in (
-            "global",
-            "project",
-        ):
-            scope_token, _, tail = tail.partition(" ")
-            scope = scope_token.lower()
-        argument = tail.strip()
+        action, scope, argument = parse_memory_args(raw_action, tail)
+        project = Path(self.session.tree.cwd or os.getcwd())
 
-        if action == "add":
-            if argument.lower() in ("global", "project"):
-                argument = tail.strip()
-            else:
-                argument = tail.strip()
-            if argument.lower().startswith("global "):
-                scope, argument = "global", argument[7:]
-            elif argument.lower().startswith("project "):
-                scope, argument = "project", argument[8:]
+        if action in ("write", "add"):
             write_parts = argument.split(maxsplit=1)
             if len(write_parts) != 2:
-                r.print_error("Usage: /memory add [global|project] <name> <content>")
+                r.print_error("Usage: /memory write [global|project] <name> <content>")
                 return True
             try:
                 path = write_memory(
-                    write_parts[0],
-                    write_parts[1],
-                    scope,
-                    project=Path(self.session.tree.cwd or os.getcwd()),
+                    write_parts[0], write_parts[1], scope, project=project
                 )
                 r.print_info(f"Memory saved: {path.name}")
             except (OSError, UnicodeError, ValueError) as exc:
                 r.print_error(f"Could not save memory: {exc}")
             return True
-        if action == "show":
+        if action in ("read", "show"):
             if not argument:
-                r.print_error("Usage: /memory show [global|project] <name>")
+                r.print_error("Usage: /memory read [global|project] <name>")
                 return True
             try:
-                r.print_info(
-                    read_memory(
-                        argument,
-                        scope,
-                        project=Path(self.session.tree.cwd or os.getcwd()),
-                    )
-                )
+                r.print_info(read_memory(argument, scope, project=project).rstrip())
             except (OSError, UnicodeError, ValueError) as exc:
                 r.print_error(f"Could not read memory: {exc}")
             return True
@@ -1825,9 +1817,7 @@ class CommandHandler:
             if argument:
                 r.print_error("Usage: /memory list [global|project]")
                 return True
-            memories = list_memories(
-                scope, project=Path(self.session.tree.cwd or os.getcwd())
-            )
+            memories = list_memories(scope, project=project)
             if not memories:
                 r.print_info(f"{scope} memories: (none)")
             else:
@@ -1835,51 +1825,19 @@ class CommandHandler:
                 for path in memories:
                     r.print_info(f"  {path.stem}")
             return True
-        if action == "read":
-            if not argument:
-                r.print_error("Usage: /memory read [global|project] <name>")
-                return True
-            try:
-                r.print_info(
-                    read_memory(
-                        argument,
-                        scope,
-                        project=Path(self.session.tree.cwd or os.getcwd()),
-                    ).rstrip()
-                )
-            except (OSError, UnicodeError, ValueError) as exc:
-                r.print_error(f"Could not read memory: {exc}")
-            return True
-        if action == "write":
-            write_parts = argument.split(maxsplit=1)
-            if len(write_parts) != 2:
-                r.print_error("Usage: /memory write [global|project] <name> <content>")
-                return True
-            try:
-                path = write_memory(
-                    write_parts[0],
-                    write_parts[1],
-                    scope,
-                    project=Path(self.session.tree.cwd or os.getcwd()),
-                )
-                r.print_info(f"Memory saved: {path.name}")
-            except (OSError, UnicodeError, ValueError) as exc:
-                r.print_error(f"Could not save memory: {exc}")
-            return True
         if action == "delete":
             if not argument:
                 r.print_error("Usage: /memory delete [global|project] <name>")
                 return True
             try:
-                delete_memory(
-                    argument, scope, project=Path(self.session.tree.cwd or os.getcwd())
-                )
+                delete_memory(argument, scope, project=project)
                 r.print_info(f"Memory deleted: {argument}")
             except (OSError, UnicodeError, ValueError) as exc:
                 r.print_error(f"Could not delete memory: {exc}")
             return True
         r.print_error(
             "Usage: /memory [list|read|write|delete] [global|project] [name] [content]"
+            " (aliases: add=write, show=read)"
         )
         return True
 
