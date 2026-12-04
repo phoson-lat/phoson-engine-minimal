@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.67.0 (2026-12-04)
+
+The bridge gains the RPCs Phoson Desktop needs for its new composer controls and project screen, and memories are now scoped to the live session.
+
+### Feat
+
+- **bridge**: new sidecar methods powering Phoson Desktop's composer and project admin:
+  - `permissions.setMode` switches the session permission mode (`ask`/`auto`/`yolo`), mirroring the TUI's Shift+Tab; `config.get` reports the effective mode as `permissionMode`.
+  - `fs.mentions` returns a bounded, cached and server-ranked walk of the workspace for the composer's `@` file mentions.
+  - `shell.run` executes a `!`-prefixed shell command gated by the bash permission policy, queueing its output as context for the next message.
+  - `session.jumpCandidates` now includes the full `text` of each user turn, so the UI can offer "edit this message" after a rewind.
+  - `mcp.project.save` / `mcp.project.remove` create, update and delete a server in the project's `.phoson/mcps.json`, reusing the global save's secret-merge and spec-cleaning rules.
+  ([#330](https://github.com/phoson-lat/phoson-engine-minimal/pull/330))
+
+### Fix
+
+- **memory**: memories are scoped to the live session and storage is hardened against corruption. ([#329](https://github.com/phoson-lat/phoson-engine-minimal/pull/329))
+
 ## v0.66.0 (2026-11-27)
 
 Files reach the model as real files on every provider, and project MCP servers show up in `/mcp` where you can approve them.
