@@ -157,28 +157,3 @@ uv run python bench/make_plots.py bench/results/bench-20260911-004146.json
   tasks execute inside the temp workspace.
 - Each `bench/results/*.json` records the effective `model`, `provider` and
   the git `commit` it ran under, so a saved baseline is auditable.
-
-## Nightly workflow
-
-`.github/workflows/nightly-agent-eval.yml` runs on a schedule (and on
-manual dispatch) and:
-
-1. resolves the target — a dispatch input, else **the committed
-   `bench/baseline.json`** (single source of truth, issue #139), else the
-   `BENCH_MODEL` / `BENCH_PROVIDER` repo vars. The committed baseline
-   targets the free OpenRouter model
-   `nvidia/nemotron-3-ultra-550b-a55b:free` (key via the
-   `OPENROUTER_API_KEY` repo secret); a local `ollama` target installs
-   Ollama and pulls the model, and a `vllm` target expects an
-   OpenAI-compatible server (set `BENCH_VLLM_BASE_URL` and, for a
-   self-hosted GPU, the `RUNNER_LABEL` repo variable),
-2. runs the bench `--repeat 3 --gate` (the runner re-enforces the baseline
-   alignment above),
-3. publishes the results as an artifact,
-4. commits the self-seeded baseline back to `main` (only when a
-   `pass_rate: null` sentinel is replaced with data), and
-5. fails the run if the gate reports a regression.
-
-The baseline is tied to a specific model + provider + commit; re-seed it
-(`--gate --bootstrap`) whenever you change the model or the eval set, and
-the nightly will follow the new target automatically.
