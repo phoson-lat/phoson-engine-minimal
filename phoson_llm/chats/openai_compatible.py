@@ -4,22 +4,21 @@ import os
 from typing import TYPE_CHECKING, Any
 from collections.abc import AsyncIterator
 
-from openai import Omit, Timeout, AsyncOpenAI
+from openai import Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.pricing import price_table_calculator
 from phoson_llm.schemas import Message, LLMEvent, ModelConfig, ToolDefinition
 from phoson_llm.chats.base import BaseLLMChat
-from phoson_llm.chats._openai_compatible import stream_chat_completions
+from phoson_llm.chats._openai_compatible import (
+    KEYLESS_API_KEY,
+    is_keyless,
+    omit_keyless_auth,
+    stream_chat_completions,
+)
 
 if TYPE_CHECKING:
     from phoson_llm.chats._openai_compatible import CostCalculator
-
-#: Stand-in key for keyless endpoints (local vLLM, LM Studio, gateways).
-#: openai>=3 refuses an empty key, so the client gets this one, and every
-#: request omits the ``Authorization`` header — what openai 2 sent for an
-#: empty key. The placeholder itself never goes over the wire.
-_KEYLESS_PLACEHOLDER = "phoson-keyless"
 
 
 class OpenAICompatibleChat(BaseLLMChat):
@@ -72,11 +71,9 @@ class OpenAICompatibleChat(BaseLLMChat):
 
         resolved_key = api_key or os.environ.get(api_key_env) or ""
         # A caller-supplied Authorization header (models.json) still wins.
-        self._keyless = not resolved_key and not any(
-            name.lower() == "authorization" for name in (default_headers or {})
-        )
+        self._keyless = is_keyless(resolved_key, default_headers)
         self._client = AsyncOpenAI(
-            api_key=resolved_key or _KEYLESS_PLACEHOLDER,
+            api_key=resolved_key or KEYLESS_API_KEY,
             base_url=base_url,
             default_headers=default_headers or None,
             timeout=sdk_timeout(Timeout),
@@ -116,16 +113,10 @@ class OpenAICompatibleChat(BaseLLMChat):
         """Drop the ``Authorization`` header from a keyless request.
 
         Applied after :meth:`_request_kwargs`, so adapter overrides cannot
-        lose it (they may add their own ``extra_headers``).
+        lose it (they may add their own ``extra_headers``, and an explicit
+        ``Authorization`` among them is kept).
         """
-        if not self._keyless:
-            return extra
-        merged = dict(extra or {})
-        merged["extra_headers"] = {
-            **(merged.get("extra_headers") or {}),
-            "Authorization": Omit(),
-        }
-        return merged
+        return omit_keyless_auth(extra) if self._keyless else extra
 
     async def stream(
         self,

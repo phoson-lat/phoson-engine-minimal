@@ -20,7 +20,12 @@ from phoson_llm.schemas import (
     ToolDefinition,
 )
 from phoson_llm.chats.base import BaseLLMChat
-from phoson_llm.chats._openai_compatible import stream_chat_completions
+from phoson_llm.chats._openai_compatible import (
+    KEYLESS_API_KEY,
+    is_keyless,
+    omit_keyless_auth,
+    stream_chat_completions,
+)
 
 
 def _openai_cost(
@@ -66,8 +71,12 @@ class OpenAIChat(BaseLLMChat):
                 at OpenAI's exact contract. For OpenRouter or Ollama use
                 their dedicated adapters instead.
         """
+        resolved_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        # A keyless self-hosted gateway: openai>=3 refuses an empty key, so
+        # the client gets a placeholder and requests carry no Authorization.
+        self._keyless = is_keyless(resolved_key)
         self._client = AsyncOpenAI(
-            api_key=api_key or os.environ.get("OPENAI_API_KEY", ""),
+            api_key=resolved_key or KEYLESS_API_KEY,
             base_url=base_url,
             timeout=sdk_timeout(Timeout),
             max_retries=SDK_MAX_RETRIES,
@@ -90,5 +99,6 @@ class OpenAIChat(BaseLLMChat):
             # `temperature`, which the shared loop already handles.
             max_tokens_key="max_completion_tokens",
             cost_calculator=_openai_cost,
+            extra_kwargs=omit_keyless_auth(None) if self._keyless else None,
         ):
             yield event

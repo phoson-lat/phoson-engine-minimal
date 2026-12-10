@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, NotRequired
 from dataclasses import field, dataclass
 from collections.abc import AsyncIterator
 
-from openai import AsyncOpenAI, APIStatusError, APIConnectionError
+from openai import Omit, AsyncOpenAI, APIStatusError, APIConnectionError
 
 from phoson_llm.utils import (
     CONTEXT_LENGTH_ERROR_CODE,
@@ -49,6 +49,38 @@ if TYPE_CHECKING:
         DocumentBlock,
         ToolDefinition,
     )
+
+
+# ─── Keyless endpoints ───────────────────────────────────────────────────────
+
+#: Stand-in key for keyless endpoints (local vLLM, LM Studio, gateways).
+#: openai>=3 refuses an empty key, so the client gets this one, and every
+#: request omits the ``Authorization`` header — what openai 2 sent for an
+#: empty key. The placeholder itself never goes over the wire.
+KEYLESS_API_KEY = "phoson-keyless"
+
+
+def _has_authorization(headers: Any) -> bool:
+    return any(str(name).lower() == "authorization" for name in headers or {})
+
+
+def is_keyless(api_key: str, default_headers: Any = None) -> bool:
+    """No key resolved and no ``Authorization`` header configured."""
+    return not api_key and not _has_authorization(default_headers)
+
+
+def omit_keyless_auth(extra: dict[str, Any] | None) -> dict[str, Any]:
+    """Request kwargs that send no ``Authorization`` header.
+
+    An ``Authorization`` the caller put in ``extra_headers`` is a real
+    per-request credential: it is kept as is, never replaced.
+    """
+    merged = dict(extra or {})
+    headers = dict(merged.get("extra_headers") or {})
+    if not _has_authorization(headers):
+        headers["Authorization"] = Omit()
+    merged["extra_headers"] = headers
+    return merged
 
 
 # ─── Cost callback contract ──────────────────────────────────────────────────
