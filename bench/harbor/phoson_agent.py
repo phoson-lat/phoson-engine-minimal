@@ -113,7 +113,7 @@ class PhosonAgent(BaseInstalledAgent):
             environment,
             command=(
                 f"{_PATH_PRELUDE}"
-                f"phoson-cli {shlex.quote(instruction)} "
+                f"phoson-cli {shlex.quote(instruction)} </dev/null "
                 f"2>&1 | tee {shlex.quote(str(transcript))}"
             ),
         )

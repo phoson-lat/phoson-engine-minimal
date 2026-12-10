@@ -38,7 +38,11 @@ def block_to_dict(block: ContentBlock) -> dict[str, Any]:
             because ``ContentBlock`` is a closed union.
     """
     if isinstance(block, TextBlock):
-        return {"type": "text", "text": block.text}
+        data: dict[str, Any] = {"type": "text", "text": block.text}
+        if block.untrusted:
+            # Written only when set: existing session files stay byte-identical.
+            data["untrusted"] = True
+        return data
     if isinstance(block, ToolUseBlock):
         return {
             "type": "tool_use",
@@ -99,7 +103,7 @@ def block_from_dict(data: dict[str, Any]) -> ContentBlock:
     """
     btype = data["type"]
     if btype == "text":
-        return TextBlock(text=data["text"])
+        return TextBlock(text=data["text"], untrusted=bool(data.get("untrusted")))
     if btype == "tool_use":
         return ToolUseBlock(
             tool_call_id=data["tool_call_id"],

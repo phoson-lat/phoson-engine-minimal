@@ -625,3 +625,13 @@ async def test_compact_blocked_while_run_in_flight() -> None:
 
     repl.compact_context.assert_not_awaited()
     assert host.warns
+
+
+def test_title_skips_an_untrusted_compaction_summary() -> None:
+    from phoson_cli.controller import _compaction_summary_message
+
+    tree = ConversationTree.new()
+    node = tree.append(None, _compaction_summary_message("Goal: X")).id
+    tree.append(node, Message(role="user", content="fix the login bug"))
+    titler = SessionTitler(SimpleNamespace(tree=tree))
+    assert titler.first_user_text() == "fix the login bug"

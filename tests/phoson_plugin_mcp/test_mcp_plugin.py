@@ -342,9 +342,11 @@ class TestMCPToggles:
         plugin._load_tools_from_servers()
 
         assert [t.name for t in plugin.get_tools()] == ["mcp_ok_t"]
-        out = capsys.readouterr().out
-        assert "'hung': timed out" in out
-        assert "'bad': boom" in out
+        captured = capsys.readouterr()
+        # Warnings go to stderr: stdout carries the one-shot answer / --json.
+        assert captured.out == ""
+        assert "'hung': timed out" in captured.err
+        assert "'bad': boom" in captured.err
 
     def test_concurrent_discovery_inside_a_running_loop(self):
         plugin, _ = self._parallel_plugin(

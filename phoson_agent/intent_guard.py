@@ -17,7 +17,12 @@ guardian into approving a harmful call. So the context builder here keeps only
 * every tool result (``role="user"`` carrying a ``ToolResultBlock`` — tool
   output is untrusted data, so it must never steer the guardian),
 * the environmental-context blocks (``[env: …]``), which are host artifacts,
-  not user intent.
+  not user intent,
+* untrusted text blocks (``TextBlock(untrusted=True)``): text that sits in a
+  user message but that the user did not write — data piped in with
+  ``cmd | phoson-cli -p "task"``, and compaction summaries, which are built
+  from assistant and tool output. The flag is provenance set by the host,
+  not a text marker, so no user or tool text can switch it on or off.
 
 Design contract — the guardian is a *tightening* layer:
 
@@ -69,6 +74,7 @@ GuardClassifier = Callable[[list[Message]], Awaitable[str]]
 #: Env-context prefix (kept in sync with ``middleware.ENV_CONTEXT_PREFIX``;
 #: duplicated here to avoid importing the middleware module for one constant).
 _ENV_CONTEXT_PREFIX = "[env: "
+
 
 #: Default system prompt for the guardian. Deliberately terse and explicit
 #: about the output contract; the host may override it.
@@ -162,11 +168,20 @@ def is_genuine_user_turn(message: Message) -> bool:
 
 
 def _message_text(message: Message) -> str:
-    """Flatten a message to plain text (images and other blocks are dropped)."""
+    """Flatten a message to plain text.
+
+    Images and other non-text blocks are dropped, and so are untrusted text
+    blocks (``TextBlock.untrusted``): text the user did not write must not
+    reach the guardian as if they had.
+    """
     content = message.content
     if isinstance(content, str):
         return content
-    parts = [block.text for block in content if isinstance(block, TextBlock)]
+    parts = [
+        block.text
+        for block in content
+        if isinstance(block, TextBlock) and not block.untrusted
+    ]
     return "\n".join(parts)
 
 

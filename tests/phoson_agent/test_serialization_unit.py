@@ -244,3 +244,24 @@ def test_legacy_document_dict_without_new_fields_loads() -> None:
 
     block = block_from_dict({"type": "document", "source": "file:///a.pdf", "pages": 1})
     assert block == DocumentBlock(source="file:///a.pdf", pages=1)
+
+
+def test_untrusted_text_flag_round_trips() -> None:
+    from phoson_agent.sessions.serialization import block_to_dict, block_from_dict
+
+    flagged = TextBlock(text="summary", untrusted=True)
+    assert block_to_dict(flagged) == {
+        "type": "text",
+        "text": "summary",
+        "untrusted": True,
+    }
+    assert block_from_dict(block_to_dict(flagged)) == flagged
+
+
+def test_plain_text_block_serializes_exactly_as_before() -> None:
+    """Existing session files must stay byte-identical."""
+    from phoson_agent.sessions.serialization import block_to_dict, block_from_dict
+
+    plain = TextBlock(text="hi")
+    assert block_to_dict(plain) == {"type": "text", "text": "hi"}
+    assert block_from_dict({"type": "text", "text": "hi"}) == plain

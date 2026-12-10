@@ -160,6 +160,21 @@ MAX_RESUME_REPLAY_MESSAGES = 200
 _LOGGER = logging.getLogger("phoson_cli.controller")
 
 
+def _compaction_summary_message(summary_text: str) -> Message:
+    """The ``user`` message that stands in for a manually compacted history.
+
+    Flagged ``untrusted``: the summary is model-written from assistant text
+    and tool output, so the permission guardian must not read it as the
+    user's intent (see ``phoson_agent.intent_guard``).
+    """
+    return Message(
+        role="user",
+        content=[
+            TextBlock(text=f"[Conversation summary]: {summary_text}", untrusted=True)
+        ],
+    )
+
+
 def _drop_env_context(messages: list[Message]) -> list[Message]:
     """Strip environmental-context blocks from a message list.
 
@@ -1995,9 +2010,7 @@ class SessionController:
             )
 
         compacted = list(system_msgs)
-        compacted.append(
-            Message(role="user", content=f"[Conversation summary]: {summary_text}")
-        )
+        compacted.append(_compaction_summary_message(summary_text))
         compacted.extend(others[cut:])
 
         after = self.summarizer.estimate_tokens(compacted)
@@ -2126,9 +2139,7 @@ class SessionController:
             return before, before, False
 
         compacted_msgs = list(system_msgs)
-        compacted_msgs.append(
-            Message(role="user", content=f"[Conversation summary]: {summary_text}")
-        )
+        compacted_msgs.append(_compaction_summary_message(summary_text))
         keep_msgs = others[cut:]
         compacted_msgs.extend(keep_msgs)
 

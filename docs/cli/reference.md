@@ -16,9 +16,21 @@ One-shot mode (no REPL, no session — for scripts and CI):
   phoson-cli "fix the failing tests"      # positional task
   phoson-cli -p "summarize this repo"     # --print flag
   echo "explain the CI failure" | phoson-cli   # piped stdin
+  make 2>&1 | phoson-cli -p "why does this fail?"   # task + piped context
+  phoson-cli -p --json "list the TODOs" | jq .content
+
+  Exit codes: 0 done, 1 error (including configuration), 2 usage error,
+  124 wall-clock budget exceeded (PHOSON_RUN_BUDGET_SECONDS).
 
 Options:
   -p, --print          Print the final answer and exit (one-shot mode)
+  --json               One-shot: print one JSON object (content, cost,
+                       usage; or the error) on stdout instead of the answer
+  --no-stdin           One-shot: do not read piped stdin as context for the
+                       task. Use it when stdin is inherited rather than meant
+                       for phoson-cli: shell loops (while read ...; do
+                       phoson-cli ...; done < file) or callers whose stdin
+                       never closes
   --auto               One-shot: run tools that would ask (programs, code,
                        deletes) instead of refusing them
   --yolo               Never ask for permission: every tool that would ask
