@@ -32,8 +32,8 @@ from phoson_cli._version import get_current_version
 from phoson_cli.terminal import stream_is_tty, cursor_output_capable
 from phoson_cli.oneshot_io import (
     write_json,
+    user_content,
     error_payload,
-    attach_context,
     stdin_is_piped,
     success_payload,
     read_piped_context,
@@ -171,6 +171,8 @@ class CliOptions:
     print_mode: bool = False
     json_output: bool = False
     no_stdin: bool = False
+    #: Piped stdin attached to an explicit one-shot task (``cmd | phoson -p``).
+    piped_context: str | None = None
     model: str | None = None
     provider: str | None = None
     theme: str | None = None
@@ -408,7 +410,7 @@ def _attach_piped_context(
             f"piped stdin is long: {omitted} characters from the middle were "
             "left out (the start and the end are kept)."
         )
-    options.task = attach_context(options.task, context)
+    options.piped_context = context
 
 
 def _require_interactive_stdin(action: str) -> None:
@@ -1019,6 +1021,7 @@ async def _run_oneshot(
     trace: bool = False,
     auto: bool = False,
     json_output: bool = False,
+    context: str | None = None,
 ) -> int:
     """Run a single agent task and print the final content to stdout.
 
@@ -1148,7 +1151,7 @@ async def _run_oneshot(
         # plugins and the chat client on the budget path too.
         run_task = asyncio.ensure_future(
             engine.run(
-                [Message(role="user", content=task)],
+                [Message(role="user", content=user_content(task, context))],
                 ModelConfig(
                     model=config.model,
                     system=build_system_prompt(
@@ -1403,6 +1406,7 @@ def _run_cli() -> None:
                     trace=options.trace,
                     auto=options.auto,
                     json_output=options.json_output,
+                    context=options.piped_context,
                 )
             )
         )
