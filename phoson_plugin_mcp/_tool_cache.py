@@ -90,9 +90,9 @@ class ToolListCache:
         found: dict[str, list[dict]] = {}
         for name, spec in servers.items():
             entry = stored.get(name)
-            if not self._fresh(entry, now) or entry.get("digest") != server_digest(
-                spec
-            ):
+            if not isinstance(entry, dict) or not self._fresh(entry, now):
+                continue
+            if entry.get("digest") != server_digest(spec):
                 continue
             tools = entry.get("tools")
             if isinstance(tools, list) and all(isinstance(t, dict) for t in tools):
