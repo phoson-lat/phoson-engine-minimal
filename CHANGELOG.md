@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.68.0 (2026-12-10)
+
+Phoson now works as a step in shell pipelines, and the permission guardian tells your words apart from text you did not write. Dependencies are upgraded to the new OpenAI and Anthropic SDKs.
+
+### Feat
+
+- **cli**: piped context for one-shot runs. `make 2>&1 | phoson-cli -p "why does this fail?"` sends the piped text to the agent as data, in its own block after the task. Input over ~200k characters keeps its head and tail (read in chunks, so memory stays bounded); TTYs, `/dev/null` and sockets are never read.
+  - `--json` prints one JSON object (`content`, `model`, `cost_usd`, `usage`, …), and `{"ok": false, "error": {"code", "message"}}` on any failure, including configuration and credential errors.
+  - `--no-stdin` for callers whose stdin never closes (shell loops, harnesses).
+  - Exit codes are listed in `--help` (0 / 1 / 2 / 124).
+  ([#333](https://github.com/phoson-lat/phoson-engine-minimal/pull/333))
+
+### Fix
+
+- **guard**: text the user did not write never counts as their intent. Text blocks carry a host-set `untrusted` flag; piped data and every compaction summary (normal, emergency and hard-truncation notice) are flagged, and the permission guardian skips them. Before, a tool result echoed into a summary could steer the guardian after compaction. Session files are unchanged unless the flag is set. ([#333](https://github.com/phoson-lat/phoson-engine-minimal/pull/333))
+- **mcp**: discovery warnings for unavailable servers go to stderr, keeping `--json` output clean. ([#333](https://github.com/phoson-lat/phoson-engine-minimal/pull/333))
+- **llm**: keyless OpenAI-compatible endpoints and self-hosted OpenAI gateways (vLLM, LM Studio, OmniRoute) keep working with openai 3, which refuses an empty key, and still receive no `Authorization` header. ([#334](https://github.com/phoson-lat/phoson-engine-minimal/pull/334))
+
+### Chore
+
+- **deps**: upgrade all dependencies, including openai 3, anthropic 2 (both now on `httpx2`), google-genai 3, mistralai 3, websockets 17 and pillow 13. The standalone binary bundles `httpx2`, `httpcore2` and `truststore`. ([#334](https://github.com/phoson-lat/phoson-engine-minimal/pull/334))
+
 ## v0.67.1 (2026-12-04)
 
 ### Fix
