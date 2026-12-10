@@ -136,15 +136,20 @@ def test_every_llm_adapter_keeps_both_blocks() -> None:
         "bedrock": bedrock._convert_messages_bedrock([message]),
         "code_assist": code_assist._message_parts(message, {}),
     }
-    try:
-        from phoson_llm.chats import gemini
-    except ImportError:  # optional SDK
-        pass
-    else:
-        converted["gemini"] = gemini._convert_messages([message])
     for name, payload in converted.items():
         text = repr(payload)
         assert "TASK" in text and "DATA" in text, name
+
+
+def test_gemini_adapter_keeps_both_blocks() -> None:
+    # The SDK is optional and loaded inside the converter, not at import.
+    pytest.importorskip("google.genai")
+    from phoson_llm.chats import gemini
+    from phoson_llm.schemas import Message
+
+    message = Message(role="user", content=oneshot_io.user_content("TASK", "DATA"))
+    text = repr(gemini._convert_messages([message]))
+    assert "TASK" in text and "DATA" in text
 
 
 # ── read_piped_context wait notice ───────────────────────────────────────────
