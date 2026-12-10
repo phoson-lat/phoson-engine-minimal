@@ -15,8 +15,6 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, NotRequired
 from dataclasses import field, dataclass
 from collections.abc import AsyncIterator
 
-from openai import Omit, AsyncOpenAI, APIStatusError, APIConnectionError
-
 from phoson_llm.utils import (
     CONTEXT_LENGTH_ERROR_CODE,
     map_error_code,
@@ -43,6 +41,11 @@ from phoson_llm.schemas import (
 )
 
 if TYPE_CHECKING:
+    # The SDK is imported where it is used, not at module level: importing
+    # ``openai`` costs ~0.3 s and this module loads with every adapter, on
+    # the CLI's startup path (see ``_lazy_client``).
+    from openai import AsyncOpenAI
+
     from phoson_llm.schemas import (
         Message,
         ContentBlock,
@@ -78,6 +81,8 @@ def omit_keyless_auth(extra: dict[str, Any] | None) -> dict[str, Any]:
     merged = dict(extra or {})
     headers = dict(merged.get("extra_headers") or {})
     if not _has_authorization(headers):
+        from openai import Omit
+
         headers["Authorization"] = Omit()
     merged["extra_headers"] = headers
     return merged
@@ -706,7 +711,7 @@ def _build_request_kwargs(
 
 
 async def stream_chat_completions(
-    client: AsyncOpenAI,
+    client: "AsyncOpenAI",
     *,
     messages: list["Message"],
     config: ModelConfig,
@@ -752,6 +757,8 @@ async def stream_chat_completions(
         Phoson ``LLMEvent`` instances in the order documented by
         :class:`phoson_llm.chats.base.BaseLLMChat`.
     """
+    from openai import APIStatusError, APIConnectionError
+
     kwargs = _build_request_kwargs(
         config=config,
         messages=messages,

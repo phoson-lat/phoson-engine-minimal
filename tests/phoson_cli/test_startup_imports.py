@@ -59,13 +59,16 @@ class TestNoEagerProviderSdks:
         )
         assert _loaded_sdks(code) == set()
 
-    def test_building_openai_loads_only_openai(self) -> None:
+    def test_building_openai_loads_no_sdk_until_its_client_is_used(self) -> None:
+        # The adapter builds its client on first use (``_lazy_client``), so
+        # the CLI pays for the SDK import after the first paint.
         code = (
             "from phoson_cli.config import PhosonConfig, build_chat\n"
-            "build_chat(PhosonConfig(provider='openai', model='gpt-4o',"
+            "chat = build_chat(PhosonConfig(provider='openai', model='gpt-4o',"
             " openai_api_key='x'))\n"
         )
-        assert _loaded_sdks(code) == {"openai"}
+        assert _loaded_sdks(code) == set()
+        assert _loaded_sdks(code + "chat.prewarm()\n") == {"openai"}
 
 
 def test_cli_import_stays_under_a_generous_ceiling() -> None:

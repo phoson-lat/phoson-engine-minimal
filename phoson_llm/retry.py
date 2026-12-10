@@ -123,6 +123,10 @@ class RetryingChat(BaseLLMChat):
         self._inner = inner
         self._policy = policy or RetryPolicy()
 
+    def prewarm(self) -> None:
+        """Prewarm the wrapped adapter (its SDK client is built lazily)."""
+        self._inner.prewarm()
+
     async def stream(
         self,
         messages: list[Message],

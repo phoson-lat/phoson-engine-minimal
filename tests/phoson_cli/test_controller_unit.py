@@ -1897,7 +1897,9 @@ def _warmup_controller(tmp_path, monkeypatch, plugin):
     return controller, sink
 
 
-def test_warmup_announces_changed_mcp_tools(tmp_path, monkeypatch) -> None:
+def test_warmup_prewarms_the_chat_and_announces_changed_mcp_tools(
+    tmp_path, monkeypatch
+) -> None:
     plugin = _RefreshingPlugin(["dokploy"])
     controller, sink = _warmup_controller(tmp_path, monkeypatch, plugin)
 
@@ -1907,6 +1909,7 @@ def test_warmup_announces_changed_mcp_tools(tmp_path, monkeypatch) -> None:
         await controller._warmup_task
 
     asyncio.run(run())
+    controller.chat.prewarm.assert_called_once_with()
     assert plugin.refreshed == 1
     assert any(
         kind == "info" and "dokploy" in message for kind, message in sink.notifications
@@ -1916,12 +1919,13 @@ def test_warmup_announces_changed_mcp_tools(tmp_path, monkeypatch) -> None:
 def test_warmup_stays_quiet_when_nothing_changed(tmp_path, monkeypatch) -> None:
     plugin = _RefreshingPlugin([])
     controller, sink = _warmup_controller(tmp_path, monkeypatch, plugin)
+    controller.chat.prewarm.side_effect = RuntimeError("no SDK")
 
     async def run() -> None:
         controller.start_warmup()
         await controller._warmup_task
 
-    asyncio.run(run())
+    asyncio.run(run())  # a failing prewarm step is not fatal
     assert plugin.refreshed == 1
     assert sink.notifications == []
 

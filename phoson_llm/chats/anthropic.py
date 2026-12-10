@@ -1,15 +1,8 @@
 import os
 import json
 import base64
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 from collections.abc import AsyncIterator
-
-import anthropic
-from anthropic.types import (
-    TextDelta,
-    ThinkingDelta,
-    InputJSONDelta,
-)
 
 from phoson_llm.utils import (
     PDF_MIME,
@@ -58,6 +51,12 @@ from phoson_llm.schemas import (
     cap_reasoning,
 )
 from phoson_llm.chats.base import BaseLLMChat
+from phoson_llm.chats._lazy_client import LazySDKClient
+
+if TYPE_CHECKING:
+    # The SDK loads on first use (``_lazy_client``): ``import anthropic``
+    # costs 0.5-1 s, which used to sit on the CLI's startup path.
+    from anthropic.types import TextDelta, ThinkingDelta, InputJSONDelta
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -362,7 +361,7 @@ def _extract_thinking_signature(final_msg: object) -> str | None:
 # ─── Adapter ─────────────────────────────────────────────────────────────────
 
 
-class AnthropicChat(BaseLLMChat):
+class AnthropicChat(LazySDKClient, BaseLLMChat):
     """Adapter for Anthropic Claude API.
 
     Supports: streaming, extended thinking, tool use, prompt caching, multimodal inputs.
@@ -379,16 +378,23 @@ class AnthropicChat(BaseLLMChat):
             api_key: Anthropic API key. Defaults to ANTHROPIC_API_KEY env var.
             base_url: Optional override for the API base URL (proxies, etc.).
         """
-        self._client = anthropic.AsyncAnthropic(
-            api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"),
-            base_url=base_url,
-            timeout=sdk_timeout(anthropic.Timeout),
-            max_retries=SDK_MAX_RETRIES,
+        self._client_kwargs: dict[str, Any] = {
+            "api_key": api_key or os.environ.get("ANTHROPIC_API_KEY"),
+            "base_url": base_url,
+            "max_retries": SDK_MAX_RETRIES,
+        }
+
+    def _build_client(self) -> Any:
+        import anthropic
+
+        return anthropic.AsyncAnthropic(
+            **self._client_kwargs, timeout=sdk_timeout(anthropic.Timeout)
         )
 
     async def aclose(self) -> None:
-        """Release the underlying HTTP connection pool."""
-        await self._client.close()
+        """Release the underlying HTTP connection pool (if one was built)."""
+        if self._client_built:
+            await self._client.close()
 
     async def stream(
         self,
@@ -406,6 +412,7 @@ class AnthropicChat(BaseLLMChat):
         Yields:
             LLMEvent objects representing the model's response stream.
         """
+        import anthropic
 
         # Prompt caching (IMPROVEMENTS.md G2 / #69): the request is built
         # so the entire stable prefix — system prompt, tool list, and
@@ -477,19 +484,19 @@ class AnthropicChat(BaseLLMChat):
                         dtype = getattr(delta, "type", None)
 
                         if dtype == "text_delta":
-                            text_delta = cast(TextDelta, delta)
+                            text_delta = cast("TextDelta", delta)
                             text_acc += text_delta.text
                             yield TokenEvent(content=text_delta.text)
 
                         elif dtype == "thinking_delta":
-                            thinking_delta = cast(ThinkingDelta, delta)
+                            thinking_delta = cast("ThinkingDelta", delta)
                             if not reasoning_acc:
                                 yield ReasoningStartEvent()
                             reasoning_acc += thinking_delta.thinking
                             yield ReasoningTokenEvent(content=thinking_delta.thinking)
 
                         elif dtype == "input_json_delta":
-                            json_delta = cast(InputJSONDelta, delta)
+                            json_delta = cast("InputJSONDelta", delta)
                             tool_args_acc[idx] = (
                                 tool_args_acc.get(idx, "") + json_delta.partial_json
                             )

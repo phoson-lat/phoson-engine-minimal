@@ -35,9 +35,8 @@ real USD cost instead of ``$0.0000``. No local price table is involved
 """
 
 import os
+from typing import Any
 from collections.abc import AsyncIterator
-
-from openai import Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.schemas import (
@@ -47,6 +46,7 @@ from phoson_llm.schemas import (
     ToolDefinition,
 )
 from phoson_llm.chats.base import BaseLLMChat
+from phoson_llm.chats._lazy_client import LazySDKClient
 from phoson_llm.chats._openai_compatible import stream_chat_completions
 
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
@@ -61,7 +61,7 @@ DEFAULT_APP_CATEGORIES = "cli-agent"
 _EPHEMERAL_CACHE_CONTROL = {"type": "ephemeral"}
 
 
-class OpenRouterChat(BaseLLMChat):
+class OpenRouterChat(LazySDKClient, BaseLLMChat):
     """Adapter for the OpenRouter API (multi-provider aggregation)."""
 
     def __init__(
@@ -89,13 +89,17 @@ class OpenRouterChat(BaseLLMChat):
             "X-OpenRouter-Categories": DEFAULT_APP_CATEGORIES,
         }
 
-        self._client = AsyncOpenAI(
-            api_key=api_key or os.environ.get("OPENROUTER_API_KEY", ""),
-            base_url=base_url,
-            default_headers=default_headers,
-            timeout=sdk_timeout(Timeout),
-            max_retries=SDK_MAX_RETRIES,
-        )
+        self._client_kwargs: dict[str, Any] = {
+            "api_key": api_key or os.environ.get("OPENROUTER_API_KEY", ""),
+            "base_url": base_url,
+            "default_headers": default_headers,
+            "max_retries": SDK_MAX_RETRIES,
+        }
+
+    def _build_client(self) -> Any:
+        from openai import Timeout, AsyncOpenAI
+
+        return AsyncOpenAI(**self._client_kwargs, timeout=sdk_timeout(Timeout))
 
     async def stream(
         self,

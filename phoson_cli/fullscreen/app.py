@@ -1502,8 +1502,8 @@ class PhosonApp:
         # has its own event loop entry point (no PhosonRepl.run), so it
         # starts the loop here. No-op when enable_monitors is off.
         self.session.controller.start_monitor_wake_loop()
-        # MCP tool-list refresh, moved off the startup path (it runs once
-        # the front end is up).
+        # SDK import, tokenizer tables and the MCP tool-list refresh, moved
+        # off the startup path (they run after the first frame).
         self.session.controller.start_warmup()
         # Startup PyPI update check (IMPROVEMENTS.md E5): background, at
         # most one round trip per day, never blocks first paint. The hint

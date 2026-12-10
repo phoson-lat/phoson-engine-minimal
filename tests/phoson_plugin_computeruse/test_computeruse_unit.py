@@ -317,3 +317,36 @@ def test_fake_backend_works_even_on_wayland(monkeypatch):
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     backend = detect_backend(name="fake", screen_size=(800, 600))
     assert backend.screen_size() == (800, 600)
+
+
+# ── import-free preflight (keeps Quartz off the startup path) ────────────
+
+
+def test_macos_backend_is_vouched_for_without_being_built(monkeypatch):
+    from phoson_plugin_computeruse.backends import factory
+
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: object())
+    plugin = ComputerUsePlugin()
+    plugin.configure({"backend": "macos"})
+    plugin.initialize()
+    assert plugin._backend is None  # built on first use
+
+
+def test_missing_quartz_still_fails_fast(monkeypatch):
+    from phoson_plugin_computeruse.backends import factory
+
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: None)
+    plugin = ComputerUsePlugin()
+    plugin.configure({"backend": "macos"})
+    with pytest.raises(ComputerUseError, match="pyobjc-framework-Quartz"):
+        plugin.initialize()
+
+
+def test_auto_on_macos_uses_the_preflight(monkeypatch):
+    from phoson_plugin_computeruse.backends import factory
+
+    monkeypatch.setattr(factory.sys, "platform", "darwin")
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(ComputerUseError, match="pyobjc-framework-Quartz"):
+        factory.preflight_backend(name="auto")
+    assert factory.preflight_backend(name="fake") is False

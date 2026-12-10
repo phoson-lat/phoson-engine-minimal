@@ -18,6 +18,17 @@ class ComputerUseError(Exception):
     """Raised when a backend is unavailable, misconfigured, or fails."""
 
 
+#: Install hint for the macOS backend's optional dependency. Shared by the
+#: backend and the factory's import-free preflight.
+MACOS_QUARTZ_HINT = (
+    "The macOS backend needs 'pyobjc-framework-Quartz'. "
+    "Install with: /extras install computeruse"
+    "  (or: phoson-cli extras install computeruse"
+    "; in a Python environment:"
+    " pip install 'phoson-engine-minimal[computeruse]')."
+)
+
+
 @dataclass(frozen=True)
 class RasterImage:
     """An encoded image plus its pixel dimensions."""

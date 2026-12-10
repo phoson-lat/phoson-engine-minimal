@@ -14,7 +14,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 
-from .base import RasterImage, ComputerBackend, ComputerUseError
+from .base import MACOS_QUARTZ_HINT, RasterImage, ComputerBackend, ComputerUseError
 from ..geometry import Region
 
 QUARTZ_AVAILABLE = True
@@ -138,12 +138,7 @@ class MacOSBackend(ComputerBackend):
     def __init__(self) -> None:
         if not QUARTZ_AVAILABLE:
             raise ComputerUseError(
-                "The macOS backend needs 'pyobjc-framework-Quartz'. "
-                "Install with: /extras install computeruse"
-                "  (or: phoson-cli extras install computeruse"
-                "; in a Python environment:"
-                " pip install 'phoson-engine-minimal[computeruse]'). "
-                f"Original error: {_QUARTZ_IMPORT_ERROR}"
+                f"{MACOS_QUARTZ_HINT} Original error: {_QUARTZ_IMPORT_ERROR}"
             )
         self._closed = False
 

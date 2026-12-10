@@ -159,8 +159,8 @@ MAX_RESUME_REPLAY_MESSAGES = 200
 
 _LOGGER = logging.getLogger("phoson_cli.controller")
 
-#: Pause before the startup warm-up (``start_warmup``) so its work does not
-#: compete with rendering the first frame.
+#: Pause before the startup warm-up (``start_warmup``) so its CPU-bound
+#: imports do not compete with rendering the first frame.
 _WARMUP_DELAY_S = 0.3
 
 
@@ -1663,9 +1663,11 @@ class SessionController:
         """Run the startup work deferred past the first paint (once).
 
         Front ends call this once the event loop runs. After a short pause
-        for the first frame it refreshes the MCP tool lists the engine was
-        built from the cache with. A changed list is announced; it applies
-        from the next engine build.
+        for the first frame it imports the provider SDK and loads the token
+        estimator's tables in a worker thread (the first turn would pay for
+        both), then refreshes the MCP tool lists the engine was built from
+        the cache with. A changed list is announced; it applies from the
+        next engine build.
         """
         if self._warmup_task is not None:
             return
@@ -1675,6 +1677,7 @@ class SessionController:
 
     async def _warmup(self) -> None:
         await asyncio.sleep(_WARMUP_DELAY_S)
+        await asyncio.to_thread(self._prewarm_runtime)
         for plugin in list(getattr(self.engine, "_loaded_plugins", [])):
             refresh = getattr(plugin, "refresh_tool_cache", None)
             if refresh is None:
@@ -1691,6 +1694,21 @@ class SessionController:
                     + ", ".join(changed)
                     + "; restart (or change any /mcp setting) to load them.",
                 )
+
+    def _prewarm_runtime(self) -> None:
+        """Pay the first turn's one-time costs now (runs in a worker thread)."""
+        from phoson_agent.plugins.summarizer import TokenEstimator
+
+        for prewarm in (
+            self.chat.prewarm,
+            # Per-run tool weight (default encoding) and the compaction gate.
+            TokenEstimator().prewarm,
+            TokenEstimator.for_provider(self.config.provider).prewarm,
+        ):
+            try:
+                prewarm()
+            except Exception:  # noqa: BLE001 - the first turn will retry
+                _LOGGER.debug("Startup prewarm step failed", exc_info=True)
 
     def start_monitor_wake_loop(self) -> None:
         """Start the autonomous wake loop (no-op when disabled/already up).
