@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.68.2 (2026-12-10)
+
+The CLI starts about six times faster with MCP servers configured: ~1.5 s → ~0.25 s to the first prompt.
+
+### Perf
+
+- **mcp**: start from the cached tool list of each MCP server (`~/.phoson/cache/mcp-tools.json`, 24 h) instead of discovering every server before the first paint. After startup the cache is refreshed in the background; if a server's tools changed, a notice asks to restart. A change to a server's config, or to the project for project servers, discards its entry; delete the file to force discovery. ([#336](https://github.com/phoson-lat/phoson-engine-minimal/pull/336))
+- **llm**: the OpenAI and Anthropic SDKs are imported when the first request is made, and warmed up in the background after the first paint. ([#336](https://github.com/phoson-lat/phoson-engine-minimal/pull/336))
+- **agent**: the tool-masking budget check no longer loads the tokenizer at startup when the catalog clearly fits or clearly exceeds the budget. ([#336](https://github.com/phoson-lat/phoson-engine-minimal/pull/336))
+- **computeruse**: on macOS, Quartz is loaded on first use instead of at startup. ([#336](https://github.com/phoson-lat/phoson-engine-minimal/pull/336))
+
 ## v0.68.1 (2026-12-10)
 
 Restores the Windows binary, missing from v0.68.0.
