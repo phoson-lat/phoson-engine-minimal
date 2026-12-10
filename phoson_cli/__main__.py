@@ -32,7 +32,6 @@ from phoson_cli._version import get_current_version
 from phoson_cli.terminal import stream_is_tty, cursor_output_capable
 from phoson_cli.oneshot_io import (
     write_json,
-    clip_context,
     error_payload,
     attach_context,
     stdin_is_piped,
@@ -114,7 +113,10 @@ Options:
   --json               One-shot: print one JSON object (content, cost,
                        usage; or the error) on stdout instead of the answer
   --no-stdin           One-shot: do not read piped stdin as context for the
-                       task (for callers whose stdin never closes)
+                       task. Use it when stdin is inherited rather than meant
+                       for phoson-cli: shell loops (while read ...; do
+                       phoson-cli ...; done < file) or callers whose stdin
+                       never closes
   --auto               One-shot: run tools that would ask (programs, code,
                        deletes) instead of refusing them
   --yolo               Never ask for permission: every tool that would ask
@@ -340,8 +342,10 @@ def _resolve_task(options: CliOptions, trace_writer: TraceWriter | None = None) 
     def fail(message: str) -> NoReturn:
         if trace_writer is not None:
             trace_writer.error(message, code="input_error")
-        else:
+        elif not options.json_output:
             print(f"Error: {message}", file=sys.stderr)
+        if options.json_output:
+            write_json(error_payload(message, code="input_error"))
         sys.exit(1)
 
     if options.task is not None:
@@ -390,15 +394,15 @@ def _attach_piped_context(
             print(f"phoson-cli: {message}", file=sys.stderr)
 
     try:
-        context = read_piped_context(
+        context, omitted = read_piped_context(
             on_wait=None if trace_writer is not None else wait_notice_printer()
-        ).rstrip()
+        )
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         notice(f"could not read piped stdin ({exc}); running the task without it.")
         return
+    context = context.rstrip()
     if not context.strip():
         return
-    context, omitted = clip_context(context)
     if omitted:
         notice(
             f"piped stdin is long: {omitted} characters from the middle were "

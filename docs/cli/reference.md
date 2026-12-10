@@ -27,7 +27,10 @@ Options:
   --json               One-shot: print one JSON object (content, cost,
                        usage; or the error) on stdout instead of the answer
   --no-stdin           One-shot: do not read piped stdin as context for the
-                       task (for callers whose stdin never closes)
+                       task. Use it when stdin is inherited rather than meant
+                       for phoson-cli: shell loops (while read ...; do
+                       phoson-cli ...; done < file) or callers whose stdin
+                       never closes
   --auto               One-shot: run tools that would ask (programs, code,
                        deletes) instead of refusing them
   --yolo               Never ask for permission: every tool that would ask

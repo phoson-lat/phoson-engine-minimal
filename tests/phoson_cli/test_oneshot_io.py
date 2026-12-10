@@ -27,7 +27,10 @@ class _FakeStdin:
 
     def read(self, size: int = -1) -> str:
         self.reads += 1
-        return self._text
+        if size is None or size < 0:
+            size = len(self._text)
+        chunk, self._text = self._text[:size], self._text[size:]
+        return chunk
 
 
 # ── stdin_is_piped ───────────────────────────────────────────────────────────
@@ -93,28 +96,78 @@ def test_wait_notice_fires_while_the_pipe_stays_open() -> None:
     release = threading.Event()
 
     class _SlowStdin:
+        done = False
+
         def read(self, size: int = -1) -> str:
+            if self.done:
+                return ""
             release.wait(5)
+            self.done = True
             return "late output"
 
     def on_wait() -> None:
         fired.set()
         release.set()
 
-    text = oneshot_io.read_piped_context(
+    text, omitted = oneshot_io.read_piped_context(
         _SlowStdin(), on_wait=on_wait, wait_seconds=0.01
     )
-    assert text == "late output"
+    assert (text, omitted) == ("late output", 0)
     assert fired.is_set()
 
 
 def test_wait_notice_does_not_fire_for_a_fast_pipe() -> None:
     fired = threading.Event()
-    text = oneshot_io.read_piped_context(
+    text, omitted = oneshot_io.read_piped_context(
         _FakeStdin("fast"), on_wait=fired.set, wait_seconds=5
     )
-    assert text == "fast"
+    assert (text, omitted) == ("fast", 0)
     assert not fired.is_set()
+
+
+@pytest.mark.parametrize(
+    "size",
+    [0, 1, 99, 100, 101, 250, 1000, 70_000, 300_000],
+)
+@pytest.mark.parametrize("chunk", [1, 7, 64, 65_536])
+def test_chunked_read_matches_clipping_the_whole_input(
+    monkeypatch, size: int, chunk: int
+) -> None:
+    text = "".join(chr(ord("a") + i % 26) for i in range(size))
+    limit = 100
+    monkeypatch.setattr(oneshot_io, "_CHUNK_CHARS", chunk)
+    expected = oneshot_io.clip_context(text, limit=limit)
+    assert oneshot_io.read_piped_context(_FakeStdin(text), limit=limit) == expected
+
+
+def test_chunked_read_keeps_memory_bounded(monkeypatch) -> None:
+    """A huge stream never accumulates past ~3x the limit."""
+    limit = 1_000
+    largest = 0
+
+    class _Endless:
+        sent = 0
+
+        def read(self, size: int = -1) -> str:
+            if self.sent >= 2_000_000:
+                return ""
+            self.sent += size
+            return "z" * size
+
+    real_join = oneshot_io._join
+
+    def spy_join(head: str, tail: str, omitted: int) -> str:
+        nonlocal largest
+        largest = max(largest, len(head) + len(tail))
+        return real_join(head, tail, omitted)
+
+    monkeypatch.setattr(oneshot_io, "_CHUNK_CHARS", 512)
+    monkeypatch.setattr(oneshot_io, "_join", spy_join)
+    stream = _Endless()
+    text, omitted = oneshot_io.read_piped_context(stream, limit=limit)
+    assert omitted == stream.sent - limit
+    assert largest == limit
+    assert "characters omitted" in text
 
 
 def test_wait_notice_is_silent_off_a_terminal() -> None:
@@ -173,10 +226,11 @@ def test_no_stdin_without_a_task_needs_one_in_print_mode(monkeypatch) -> None:
 
 
 def test_long_piped_stdin_is_clipped_with_a_notice(monkeypatch, capsys, piped) -> None:
+    real_read = oneshot_io.read_piped_context
     monkeypatch.setattr(
         main_module,
-        "clip_context",
-        lambda text: oneshot_io.clip_context(text, limit=100),
+        "read_piped_context",
+        lambda **kwargs: real_read(limit=100, **kwargs),
     )
     monkeypatch.setattr(sys, "stdin", _FakeStdin(text="x" * 1000 + "END"))
     options = parse_args(["-p", "summarize"])
@@ -213,6 +267,32 @@ def test_real_pipe_is_attached_end_to_end(monkeypatch) -> None:
         main_module._resolve_task(options)
     assert options.task is not None
     assert "<stdin>\nTraceback: boom\n</stdin>" in options.task
+
+
+def test_json_input_error_is_a_json_object(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(text="   "))
+    options = parse_args(["--json", "-p"])
+    with pytest.raises(SystemExit) as exc_info:
+        main_module._resolve_task(options)
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "input_error"
+    assert "empty stdin" in payload["error"]["message"]
+
+
+def test_sockets_are_not_treated_as_piped() -> None:
+    import socket
+
+    left, right = socket.socketpair()
+    try:
+        with left.makefile("r") as stream:
+            assert oneshot_io.stdin_is_piped(stream) is False
+    finally:
+        left.close()
+        right.close()
 
 
 def test_json_and_no_stdin_flags_parse() -> None:
