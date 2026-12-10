@@ -382,7 +382,7 @@ class AnthropicChat(BaseLLMChat):
         self._client = anthropic.AsyncAnthropic(
             api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"),
             base_url=base_url,
-            timeout=sdk_timeout(),
+            timeout=sdk_timeout(anthropic.Timeout),
             max_retries=SDK_MAX_RETRIES,
         )
 

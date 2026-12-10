@@ -10,6 +10,7 @@ adapter calls it.
 from dataclasses import field, dataclass
 from collections.abc import AsyncIterator
 
+import httpx2
 import pytest
 
 from phoson_llm.schemas import (
@@ -442,15 +443,11 @@ async def test_api_status_5xx_is_retryable() -> None:
 
     class _BoomCompletions:
         async def create(self, **kwargs: object) -> _FakeStream:
-            req = type("Req", (), {})()
+            req = httpx2.Request("POST", "http://test/v1/chat/completions")
             body = {"error": {"message": "upstream blew up"}}
             raise APIStatusError(
                 "boom",
-                response=type(
-                    "Resp",
-                    (),
-                    {"status_code": 503, "request": req, "headers": {}},
-                )(),
+                response=httpx2.Response(503, request=req),
                 body=body,
             )
 
@@ -480,16 +477,12 @@ async def test_api_status_400_context_length_is_classified() -> None:
 
     class _BoomCompletions:
         async def create(self, **kwargs: object) -> _FakeStream:
-            req = type("Req", (), {})()
+            req = httpx2.Request("POST", "http://test/v1/chat/completions")
             message = "prompt is too long: 199999 tokens > 198000 maximum"
             body = {"error": {"message": message}}
             raise APIStatusError(
                 message,
-                response=type(
-                    "Resp",
-                    (),
-                    {"status_code": 400, "request": req, "headers": {}},
-                )(),
+                response=httpx2.Response(400, request=req),
                 body=body,
             )
 
@@ -517,15 +510,11 @@ async def test_api_status_400_unrelated_is_not_context_error() -> None:
 
     class _BoomCompletions:
         async def create(self, **kwargs: object) -> _FakeStream:
-            req = type("Req", (), {})()
+            req = httpx2.Request("POST", "http://test/v1/chat/completions")
             body = {"error": {"message": "invalid model name"}}
             raise APIStatusError(
                 "boom",
-                response=type(
-                    "Resp",
-                    (),
-                    {"status_code": 400, "request": req, "headers": {}},
-                )(),
+                response=httpx2.Response(400, request=req),
                 body=body,
             )
 

@@ -37,7 +37,7 @@ real USD cost instead of ``$0.0000``. No local price table is involved
 import os
 from collections.abc import AsyncIterator
 
-from openai import AsyncOpenAI
+from openai import Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.schemas import (
@@ -93,7 +93,7 @@ class OpenRouterChat(BaseLLMChat):
             api_key=api_key or os.environ.get("OPENROUTER_API_KEY", ""),
             base_url=base_url,
             default_headers=default_headers,
-            timeout=sdk_timeout(),
+            timeout=sdk_timeout(Timeout),
             max_retries=SDK_MAX_RETRIES,
         )
 
