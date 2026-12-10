@@ -293,3 +293,60 @@ class TestEngineE2E:
         assert "mcp_alpha_search_web" in second
         assert "mcp_alpha_fetch_page" not in second
         assert second[: len(first)] == first  # KV-cache invariant
+
+
+# ── budget gate without a tokenizer (startup path) ───────────────────────
+
+
+def _count_weights(monkeypatch) -> list[int]:
+    """Record every exact (tiktoken) weight the catalog computes."""
+    calls: list[int] = []
+    real = ToolCatalog._weight
+
+    def spy(tools):
+        calls.append(len(tools))
+        return real(tools)
+
+    monkeypatch.setattr(ToolCatalog, "_weight", staticmethod(spy))
+    return calls
+
+
+def test_small_catalog_is_settled_without_counting(monkeypatch):
+    calls = _count_weights(monkeypatch)
+    catalog = ToolCatalog([_tool("a")], [_tool("b")], budget_tokens=100_000)
+    assert catalog.active is False
+    assert calls == []
+
+
+def test_far_over_budget_is_settled_without_counting(monkeypatch):
+    calls = _count_weights(monkeypatch)
+    hidden = [_tool(f"t{i}", "word " * 40) for i in range(50)]
+    catalog = ToolCatalog([_tool("a")], hidden, budget_tokens=100)
+    assert catalog.active is True
+    assert calls == []
+
+
+def test_padding_does_not_mask_a_catalog_that_fits(monkeypatch):
+    """Long whitespace runs are few tokens: bytes alone must not mask."""
+    calls = _count_weights(monkeypatch)
+    padded = _tool("mcp_test_read", "Read files." + " " * 1000)
+    catalog = ToolCatalog([_tool("a")], [padded], budget_tokens=150)
+    assert catalog.active is False
+    assert calls  # settled by the exact count
+
+
+def test_near_budget_still_counts_exactly(monkeypatch):
+    core, hidden = [_tool("a")], [_tool("b"), _tool("c")]
+    exact = TokenEstimator().count_tools(
+        [
+            ToolDefinition(
+                name=t.name, description=t.description, parameters=t.parameters
+            )
+            for t in core + hidden
+        ]
+    )
+    calls = _count_weights(monkeypatch)
+    # Payload bytes sit between the budget and the clear-over margin.
+    assert ToolCatalog(core, hidden, budget_tokens=exact).active is False
+    assert ToolCatalog(core, hidden, budget_tokens=exact - 1).active is True
+    assert len(calls) == 2

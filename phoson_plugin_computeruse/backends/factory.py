@@ -7,8 +7,27 @@ is reported explicitly instead of pretending an X11 fallback works.
 
 import os
 import sys
+import importlib.util
 
-from .base import ComputerBackend, ComputerUseError
+from .base import MACOS_QUARTZ_HINT, ComputerBackend, ComputerUseError
+
+
+def preflight_backend(*, name: str = "auto") -> bool:
+    """Check, without building it, that ``detect_backend(name)`` can work.
+
+    Returns ``True`` when the check settled it, ``False`` when only building
+    the backend can tell (the caller then builds it). Raises the same
+    :class:`ComputerUseError` as :func:`detect_backend` for a missing
+    dependency. Only macOS is settled here: building that backend imports the
+    Quartz bridge (~0.15 s), which sat on the CLI's startup path, while a
+    module-spec lookup answers the same question for free.
+    """
+    requested = (name or "auto").strip().lower()
+    if requested == "macos" or (requested == "auto" and sys.platform == "darwin"):
+        if importlib.util.find_spec("Quartz") is None:
+            raise ComputerUseError(MACOS_QUARTZ_HINT)
+        return True
+    return False
 
 
 def detect_backend(

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from phoson_agent import Plugin, AgentTool
 from phoson_llm.schemas import ImageBlock
 from phoson_agent.models import CODE_RESULT_KEY, OUTPUT_SCHEMA_KEY, ImageToolResult
+from phoson_plugin_mcp._tool_cache import ToolListCache
 
 try:
     from mcp import ClientSession, StdioServerParameters
@@ -553,6 +554,16 @@ class MCPPlugin(Plugin):
         # Per-server stderr sinks (see _open_errlog): the stdio transport
         # pipes each subprocess's stderr here instead of the terminal.
         self._errlog_files: dict[str, Any] = {}
+        # Tool-list cache (``_tool_cache``): off unless ``tool_cache_file`` is
+        # configured. Servers whose tools came from it await a background
+        # ``refresh_tool_cache``; ``_cached_dumps`` is what they started with.
+        self._tool_cache: ToolListCache | None = None
+        self._cached_dumps: dict[str, list[dict]] = {}
+        # Raw lists from the latest discovery, for the cache.
+        self._discovered_remote: dict[str, list[Any]] = {}
+        # Servers that came from a project's ``.phoson/mcps.json``, with the
+        # project root: part of their cache identity (see ``_cache_specs``).
+        self._project_roots: dict[str, Path] = {}
 
     @property
     def name(self) -> str:
@@ -573,6 +584,10 @@ class MCPPlugin(Plugin):
 
         if "tool_name_prefix" in config:
             self.tool_name_prefix = str(config["tool_name_prefix"])
+
+        if "tool_cache_file" in config:
+            path = config["tool_cache_file"]
+            self._tool_cache = ToolListCache(Path(path)) if path else None
 
         # Allow inline server configuration
         if "servers" in config:
@@ -624,6 +639,8 @@ class MCPPlugin(Plugin):
                             self.config_file,
                         )
                     self.servers[name] = spec
+                    if is_project_file and project_root is not None:
+                        self._project_roots[name] = project_root
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in {path}: {e}") from e
         except Exception as e:
@@ -648,8 +665,10 @@ class MCPPlugin(Plugin):
     def _load_tools_from_servers(self) -> None:
         """Load and discover tools from all configured MCP servers.
 
-        Every enabled server is started and listed **concurrently**, each
-        bounded by its ``startup_timeout`` (seconds, default
+        Servers with a valid entry in the tool-list cache start from it
+        without being contacted (see :meth:`refresh_tool_cache`). Every other
+        enabled server is started and listed **concurrently**, each bounded
+        by its ``startup_timeout`` (seconds, default
         :data:`DEFAULT_STARTUP_TIMEOUT_S`), so startup takes as long as the
         slowest server instead of the sum of all of them, and a server that
         hangs cannot block the CLI. Tools keep the configuration order.
@@ -668,16 +687,37 @@ class MCPPlugin(Plugin):
         if not enabled:
             return
 
-        try:
-            asyncio.get_running_loop()
-            running_loop = True
-        except RuntimeError:
-            running_loop = False
+        outcomes: dict[str, list[AgentTool] | BaseException] = {}
+        self._cached_dumps = {}
+        if self._tool_cache is not None:
+            for name, dumps in self._tool_cache.load(
+                self._cache_specs(enabled)
+            ).items():
+                tools = self._agent_tools_from_dumps(name, dumps)
+                if tools is not None:
+                    outcomes[name] = tools
+                    self._cached_dumps[name] = dumps
 
-        results = self._run_blocking(
-            lambda: self._discover_all(enabled), use_thread=running_loop
-        )
-        for (server_name, _config), outcome in zip(enabled, results, strict=True):
+        missing = [(name, config) for name, config in enabled if name not in outcomes]
+        if missing:
+            try:
+                asyncio.get_running_loop()
+                running_loop = True
+            except RuntimeError:
+                running_loop = False
+
+            self._discovered_remote = {}
+            results = self._run_blocking(
+                lambda: self._discover_all(missing), use_thread=running_loop
+            )
+            outcomes.update(
+                (name, outcome)
+                for (name, _config), outcome in zip(missing, results, strict=True)
+            )
+            self._save_discovered(missing, results)
+
+        for server_name, _config in enabled:
+            outcome = outcomes[server_name]
             if isinstance(outcome, BaseException):
                 # stderr: stdout belongs to the answer (one-shot prints it, and
                 # ``--json`` promises exactly one JSON object there).
@@ -688,6 +728,109 @@ class MCPPlugin(Plugin):
                 )
                 continue
             self.tools_cache.extend(outcome)
+
+    def _agent_tools_from_dumps(
+        self, server_name: str, dumps: list[dict]
+    ) -> list[AgentTool] | None:
+        """Rebuild a cached tool list; ``None`` (a cache miss) when it fails.
+
+        Conversion is guarded too: the cache keeps disabled tools, and one
+        that turns out unconvertible once enabled must cost a live discovery
+        of its server, as it would without the cache, not the whole plugin.
+        """
+        from mcp.types import Tool
+
+        try:
+            remote = [Tool.model_validate(dump) for dump in dumps]
+            return self._agent_tools_from_remote_tools(server_name, remote)
+        except Exception:  # noqa: BLE001 - unusable entry: rediscover
+            logger.debug("Ignoring unusable cached tools of %r", server_name)
+            return None
+
+    @staticmethod
+    def _dump_remote_tools(remote: list[Any]) -> list[dict] | None:
+        """JSON form of SDK tool objects; ``None`` for anything else."""
+        try:
+            return [
+                tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+                for tool in remote
+            ]
+        except Exception:  # noqa: BLE001 - not an SDK model: do not cache
+            return None
+
+    def _cache_specs(
+        self, servers: list[tuple[str, dict[str, Any]]]
+    ) -> dict[str, dict[str, Any]]:
+        """Each server's settings as the cache identifies them.
+
+        A project server's command may be relative to its project (``python
+        server.py``): the same name and settings in two projects run two
+        different servers, so the project root joins their identity.
+        """
+        specs: dict[str, dict[str, Any]] = {}
+        for name, config in servers:
+            root = self._project_roots.get(name)
+            specs[name] = (
+                {**config, "__phoson_project_root__": str(root)} if root else config
+            )
+        return specs
+
+    def _save_discovered(
+        self,
+        servers: list[tuple[str, dict[str, Any]]],
+        results: list[Any],
+    ) -> tuple[dict[str, list[dict]], bool]:
+        """Cache the lists just discovered.
+
+        Returns them by server name, and whether they were saved.
+        """
+        fresh: dict[str, list[dict]] = {}
+        for (name, _config), outcome in zip(servers, results, strict=True):
+            remote = self._discovered_remote.pop(name, None)
+            if isinstance(outcome, BaseException) or remote is None:
+                continue
+            dumps = self._dump_remote_tools(remote)
+            if dumps is not None:
+                fresh[name] = dumps
+        saved = False
+        if self._tool_cache is not None:
+            specs = self._cache_specs(servers)
+            saved = self._tool_cache.store(
+                {name: (specs[name], dumps) for name, dumps in fresh.items()}
+            )
+        return fresh, saved
+
+    async def refresh_tool_cache(self) -> list[str]:
+        """Re-discover the servers that started from the cache; save the lists.
+
+        Hosts call this in the background once they are up. The running
+        engine keeps the tools it was built with; a changed list applies
+        from the next build (next start, or a ``/mcp`` change). Returns the
+        servers whose list changed. Failures are logged, never raised.
+        """
+        import asyncio
+
+        cached, self._cached_dumps = self._cached_dumps, {}
+        servers = [
+            (name, self.servers[name]) for name in cached if name in self.servers
+        ]
+        if not servers or self._tool_cache is None:
+            return []
+        self._discovered_remote = {}
+        results = await self._discover_all(servers)
+        for (name, _config), outcome in zip(servers, results, strict=True):
+            if isinstance(outcome, BaseException):
+                logger.info(
+                    "MCP server %r: background tool refresh failed: %s",
+                    name,
+                    _describe_discovery_error(outcome),
+                )
+        fresh, saved = await asyncio.to_thread(self._save_discovered, servers, results)
+        if not saved:
+            # The next build would load the old lists: announcing a change
+            # it would not pick up only misleads.
+            return []
+        return [name for name, dumps in fresh.items() if dumps != cached.get(name)]
 
     async def _discover_all(
         self, servers: list[tuple[str, dict[str, Any]]]
@@ -739,6 +882,7 @@ class MCPPlugin(Plugin):
     ) -> list[AgentTool]:
         """Discover real tools from an MCP server and convert them to AgentTools."""
         tools_result = await self._list_server_tools(server_name, server_config)
+        self._discovered_remote[server_name] = tools_result
         return self._agent_tools_from_remote_tools(server_name, tools_result)
 
     def _create_proxy_tools(self, server_name: str) -> list[AgentTool]:

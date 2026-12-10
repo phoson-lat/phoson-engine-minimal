@@ -29,7 +29,7 @@ from phoson_agent.plugin import Plugin
 
 from .geometry import Frame, Region, fit_within
 from .backends.base import ComputerBackend, ComputerUseError
-from .backends.factory import detect_backend
+from .backends.factory import detect_backend, preflight_backend
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +130,14 @@ class ComputerUsePlugin(Plugin):
                 self._fake_screen_size = (int(size[0]), int(size[1]))
 
     def initialize(self) -> None:
-        """Resolve the backend eagerly so misconfiguration fails fast."""
-        self._backend_impl()
+        """Fail fast on a misconfigured or unavailable backend.
+
+        A backend the preflight can vouch for without importing it (macOS)
+        is built on first use, keeping its import off the startup path;
+        any other backend is built now.
+        """
+        if not preflight_backend(name=self._backend_name):
+            self._backend_impl()
 
     def cleanup(self) -> None:
         self.close()

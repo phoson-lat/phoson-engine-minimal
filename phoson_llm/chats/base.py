@@ -72,6 +72,14 @@ class BaseLLMChat(ABC):
         """
         ...
 
+    def prewarm(self) -> None:
+        """Do one-time setup now instead of on the first request.
+
+        Adapters that build their SDK client lazily (``_lazy_client``) import
+        the SDK here. Hosts may call it from a worker thread once their UI is
+        up, so the first request does not pay for it. Default: nothing.
+        """
+
     # ── Async complete ────────────────────────────────────────────────────────
 
     async def complete(

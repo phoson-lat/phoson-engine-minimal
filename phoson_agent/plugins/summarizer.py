@@ -138,6 +138,24 @@ def _emergency_summary_message(summary_text: str) -> Message:
     )
 
 
+def tool_schema_text(tools: list[ToolDefinition]) -> str:
+    """The canonical JSON of tool schemas that token estimates are taken on."""
+    return json.dumps(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                },
+            }
+            for t in tools
+        ],
+        ensure_ascii=True,
+    )
+
+
 class TokenEstimator:
     """Estimates token count for messages using tiktoken."""
 
@@ -191,22 +209,15 @@ class TokenEstimator:
         """
         if not tools:
             return 0
-        return self.count_text(
-            json.dumps(
-                [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters,
-                        },
-                    }
-                    for t in tools
-                ],
-                ensure_ascii=True,
-            )
-        )
+        return self.count_text(tool_schema_text(tools))
+
+    def prewarm(self) -> None:
+        """Load the BPE table now (e.g. from a worker thread after startup).
+
+        tiktoken caches encodings process-wide, so a later estimator for the
+        same encoding — the first turn's auto-compact gate — finds it loaded.
+        """
+        self._encoding  # noqa: B018 - the cached_property load is the point
 
     def count_system(self, system: str | None) -> int:
         """Estimate the token weight of the system prompt (I-91).

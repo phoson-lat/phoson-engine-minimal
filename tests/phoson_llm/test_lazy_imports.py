@@ -57,13 +57,18 @@ class TestLazySdkLoading:
         # pulling an adapter SDK (the factory binds it with a cheap import).
         assert _loaded_sdks("import phoson_llm\nassert phoson_llm.chats") == set()
 
-    def test_accessing_openai_adapter_loads_only_openai(self) -> None:
-        assert _loaded_sdks("import phoson_llm\nphoson_llm.OpenAIChat") == {"openai"}
+    def test_accessing_an_adapter_loads_no_sdk(self) -> None:
+        # Adapters import their SDK when the client is first built.
+        for name in ("OpenAIChat", "AnthropicChat", "OpenRouterChat"):
+            assert _loaded_sdks(f"import phoson_llm\nphoson_llm.{name}") == set()
 
-    def test_accessing_anthropic_adapter_loads_only_anthropic(self) -> None:
-        assert _loaded_sdks("import phoson_llm\nphoson_llm.AnthropicChat") == {
-            "anthropic"
-        }
+    def test_building_the_openai_client_loads_only_openai(self) -> None:
+        code = "import phoson_llm\nphoson_llm.OpenAIChat(api_key='k').prewarm()"
+        assert _loaded_sdks(code) == {"openai"}
+
+    def test_building_the_anthropic_client_loads_only_anthropic(self) -> None:
+        code = "import phoson_llm\nphoson_llm.AnthropicChat(api_key='k').prewarm()"
+        assert _loaded_sdks(code) == {"anthropic"}
 
 
 def _python_files() -> list[Path]:

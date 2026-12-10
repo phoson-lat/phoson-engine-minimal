@@ -40,6 +40,29 @@ def _to_definition(tool: AgentTool) -> ToolDefinition:
     )
 
 
+def _exceeds_budget(tools: list[AgentTool], budget_tokens: int) -> bool:
+    """Whether the catalog's token weight is over ``budget_tokens``.
+
+    Two bounds that need no BPE table (whose load, ~0.15 s, used to sit on
+    the CLI's startup path) settle the gate when the catalog is clearly on
+    one side of the budget; only a catalog between them is counted exactly:
+
+    - Every token covers at least one byte: at most ``budget`` bytes fits.
+    - tiktoken's pre-tokenizer never puts two space-separated words in one
+      token, so there are at least as many tokens as words. The schema JSON
+      (``ensure_ascii``) has no raw whitespace but spaces, so ``split()``
+      counts exactly those words. More words than the budget is over it.
+    """
+    from phoson_agent.plugins.summarizer import tool_schema_text
+
+    text = tool_schema_text([_to_definition(t) for t in tools])
+    if len(text.encode()) <= budget_tokens:
+        return False
+    if len(text.split()) > budget_tokens:
+        return True
+    return ToolCatalog._weight(tools) > budget_tokens
+
+
 def _tokens(text: str) -> set[str]:
     return {t for t in re.split(r"[^0-9a-z]+", text.lower()) if len(t) >= 2}
 
@@ -95,8 +118,9 @@ class ToolCatalog:
         self.active: bool = (
             budget_tokens is not None
             and bool(self._hidden)
-            and self._weight(list(self._core) + list(self._hidden.values()))
-            > budget_tokens
+            and _exceeds_budget(
+                list(self._core) + list(self._hidden.values()), budget_tokens
+            )
         )
         if self.active:
             self._discover_tool = _make_discover_tool(self)

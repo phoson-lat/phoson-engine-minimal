@@ -1860,3 +1860,86 @@ async def test_live_metrics_survive_error_and_cancel(tmp_path) -> None:
     assert controller.session_metrics.step_count == 1
     assert controller.session_metrics.total_cost_usd == pytest.approx(0.05)
     assert controller.session_metrics.total_output_tokens == 5
+
+
+# ── startup warm-up (work moved off the first paint) ─────────────────────
+
+
+class _RefreshingPlugin(Plugin):
+    """A loaded plugin exposing the MCP plugin's ``refresh_tool_cache``."""
+
+    def __init__(self, result=None, *, hang: bool = False) -> None:
+        self.result = result or []
+        self.hang = hang
+        self.refreshed = 0
+
+    @property
+    def name(self) -> str:
+        return "refreshing"
+
+    @property
+    def version(self) -> str:
+        return "0"
+
+    async def refresh_tool_cache(self) -> list[str]:
+        self.refreshed += 1
+        if self.hang:
+            await asyncio.sleep(3600)
+        return self.result
+
+
+def _warmup_controller(tmp_path, monkeypatch, plugin):
+    import phoson_cli.controller as controller_module
+
+    monkeypatch.setattr(controller_module, "_WARMUP_DELAY_S", 0)
+    controller, sink = _make_controller(tmp_path)
+    controller.engine._loaded_plugins.append(plugin)
+    return controller, sink
+
+
+def test_warmup_prewarms_the_chat_and_announces_changed_mcp_tools(
+    tmp_path, monkeypatch
+) -> None:
+    plugin = _RefreshingPlugin(["dokploy"])
+    controller, sink = _warmup_controller(tmp_path, monkeypatch, plugin)
+
+    async def run() -> None:
+        controller.start_warmup()
+        controller.start_warmup()  # idempotent
+        await controller._warmup_task
+
+    asyncio.run(run())
+    controller.chat.prewarm.assert_called_once_with()
+    assert plugin.refreshed == 1
+    assert any(
+        kind == "info" and "dokploy" in message for kind, message in sink.notifications
+    )
+
+
+def test_warmup_stays_quiet_when_nothing_changed(tmp_path, monkeypatch) -> None:
+    plugin = _RefreshingPlugin([])
+    controller, sink = _warmup_controller(tmp_path, monkeypatch, plugin)
+    controller.chat.prewarm.side_effect = RuntimeError("no SDK")
+
+    async def run() -> None:
+        controller.start_warmup()
+        await controller._warmup_task
+
+    asyncio.run(run())  # a failing prewarm step is not fatal
+    assert plugin.refreshed == 1
+    assert sink.notifications == []
+
+
+def test_shutdown_cancels_a_pending_warmup(tmp_path, monkeypatch) -> None:
+    plugin = _RefreshingPlugin(hang=True)
+    controller, _sink = _warmup_controller(tmp_path, monkeypatch, plugin)
+
+    async def run() -> None:
+        controller.start_warmup()
+        while plugin.refreshed == 0:
+            await asyncio.sleep(0.01)
+        task = controller._warmup_task
+        await asyncio.wait_for(controller.shutdown(), timeout=5)
+        assert task.cancelled()
+
+    asyncio.run(run())

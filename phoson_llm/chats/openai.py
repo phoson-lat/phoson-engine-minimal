@@ -7,9 +7,8 @@ by the shared loop.
 """
 
 import os
+from typing import Any
 from collections.abc import AsyncIterator
-
-from openai import Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.pricing import calculate_cost
@@ -20,6 +19,7 @@ from phoson_llm.schemas import (
     ToolDefinition,
 )
 from phoson_llm.chats.base import BaseLLMChat
+from phoson_llm.chats._lazy_client import LazySDKClient
 from phoson_llm.chats._openai_compatible import (
     KEYLESS_API_KEY,
     is_keyless,
@@ -46,7 +46,7 @@ def _openai_cost(
     )
 
 
-class OpenAIChat(BaseLLMChat):
+class OpenAIChat(LazySDKClient, BaseLLMChat):
     """Adapter for the OpenAI Chat Completions API.
 
     The adapter is intentionally tiny: it builds an ``AsyncOpenAI`` client
@@ -75,12 +75,16 @@ class OpenAIChat(BaseLLMChat):
         # A keyless self-hosted gateway: openai>=3 refuses an empty key, so
         # the client gets a placeholder and requests carry no Authorization.
         self._keyless = is_keyless(resolved_key)
-        self._client = AsyncOpenAI(
-            api_key=resolved_key or KEYLESS_API_KEY,
-            base_url=base_url,
-            timeout=sdk_timeout(Timeout),
-            max_retries=SDK_MAX_RETRIES,
-        )
+        self._client_kwargs: dict[str, Any] = {
+            "api_key": resolved_key or KEYLESS_API_KEY,
+            "base_url": base_url,
+            "max_retries": SDK_MAX_RETRIES,
+        }
+
+    def _build_client(self) -> Any:
+        from openai import Timeout, AsyncOpenAI
+
+        return AsyncOpenAI(**self._client_kwargs, timeout=sdk_timeout(Timeout))
 
     async def stream(
         self,

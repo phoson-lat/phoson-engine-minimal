@@ -90,6 +90,9 @@ MCP = OfficialPlugin(
     settings=lambda c: {
         "config_file": str(c.mcp_config_file),
         "tool_name_prefix": "mcp",
+        # Start from the last discovered tool lists instead of contacting
+        # every server before the first paint (see ``_tool_cache``).
+        "tool_cache_file": str(Path("~/.phoson/cache/mcp-tools.json").expanduser()),
     },
     disabled_msg="MCP disabled",
     failure_msg="Failed to initialise MCP plugin: {exc}",

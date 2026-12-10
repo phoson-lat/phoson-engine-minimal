@@ -207,6 +207,9 @@ class PhosonRepl(SessionFrontend):
         # loop, so it starts here (the controller __init__ runs before it
         # in the classic REPL). No-op when enable_monitors is off.
         self.controller.start_monitor_wake_loop()
+        # SDK import, tokenizer tables and the MCP tool-list refresh, moved
+        # off the startup path (they run after the first prompt is up).
+        self.controller.start_warmup()
 
         key_bindings = KeyBindings()
 

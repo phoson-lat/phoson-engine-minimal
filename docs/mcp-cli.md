@@ -300,6 +300,17 @@ warning and the others still load:
 {"mcpServers": {"big-index": {"command": "my-server", "startup_timeout": 90}}}
 ```
 
+After the first start, the CLI does not wait for that. Each server's tool
+list is saved in `~/.phoson/cache/mcp-tools.json`, and the next start uses the
+saved list without contacting the server. Once the screen is up, the CLI asks
+the servers again in the background and saves what they answer. If a server's
+tools changed, you get a notice, and the new tools load at the next start or
+after any `/mcp` change. A saved list is ignored if it is more than a day old
+or if you changed how the server is reached (`command`, `args`, `env`, `url`,
+`headers`). Changing `enabled`, a tool toggle, `hints` or `startup_timeout`
+keeps it. A project server (`.phoson/mcps.json`) has its own list in each
+project. Delete the file to force a full discovery.
+
 ## 🔌 Transport Types
 
 ### STDIO Transport (Default)

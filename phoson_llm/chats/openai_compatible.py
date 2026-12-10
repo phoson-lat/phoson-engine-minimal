@@ -4,12 +4,11 @@ import os
 from typing import TYPE_CHECKING, Any
 from collections.abc import AsyncIterator
 
-from openai import Timeout, AsyncOpenAI
-
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.pricing import price_table_calculator
 from phoson_llm.schemas import Message, LLMEvent, ModelConfig, ToolDefinition
 from phoson_llm.chats.base import BaseLLMChat
+from phoson_llm.chats._lazy_client import LazySDKClient
 from phoson_llm.chats._openai_compatible import (
     KEYLESS_API_KEY,
     is_keyless,
@@ -21,7 +20,7 @@ if TYPE_CHECKING:
     from phoson_llm.chats._openai_compatible import CostCalculator
 
 
-class OpenAICompatibleChat(BaseLLMChat):
+class OpenAICompatibleChat(LazySDKClient, BaseLLMChat):
     """Generic adapter for OpenAI-compatible Chat Completions APIs.
 
     Args:
@@ -72,13 +71,17 @@ class OpenAICompatibleChat(BaseLLMChat):
         resolved_key = api_key or os.environ.get(api_key_env) or ""
         # A caller-supplied Authorization header (models.json) still wins.
         self._keyless = is_keyless(resolved_key, default_headers)
-        self._client = AsyncOpenAI(
-            api_key=resolved_key or KEYLESS_API_KEY,
-            base_url=base_url,
-            default_headers=default_headers or None,
-            timeout=sdk_timeout(Timeout),
-            max_retries=SDK_MAX_RETRIES,
-        )
+        self._client_kwargs: dict[str, Any] = {
+            "api_key": resolved_key or KEYLESS_API_KEY,
+            "base_url": base_url,
+            "default_headers": default_headers or None,
+            "max_retries": SDK_MAX_RETRIES,
+        }
+
+    def _build_client(self) -> Any:
+        from openai import Timeout, AsyncOpenAI
+
+        return AsyncOpenAI(**self._client_kwargs, timeout=sdk_timeout(Timeout))
 
     def __repr__(self) -> str:
         return f"{self._provider_name}Chat(base_url={self._base_url!r})"

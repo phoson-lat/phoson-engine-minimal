@@ -159,6 +159,10 @@ MAX_RESUME_REPLAY_MESSAGES = 200
 
 _LOGGER = logging.getLogger("phoson_cli.controller")
 
+#: Pause before the startup warm-up (``start_warmup``) so its CPU-bound
+#: imports do not compete with rendering the first frame.
+_WARMUP_DELAY_S = 0.3
+
 
 def _compaction_summary_message(summary_text: str) -> Message:
     """The ``user`` message that stands in for a manually compacted history.
@@ -299,6 +303,8 @@ class SessionController:
         # points once an event loop exists (None until then / when the
         # monitor plugin is disabled).
         self._monitor_wake_task: asyncio.Task | None = None
+        # Startup work deferred past the first paint (``start_warmup``).
+        self._warmup_task: asyncio.Task | None = None
         # True while the wake providers still need ``ensure_started()``: a
         # controller built off the event loop (e.g. in a worker thread, as
         # the desktop bridge does) cannot schedule it, so it is retried on
@@ -932,6 +938,15 @@ class SessionController:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         self._monitor_wake_task = None
+        # The warm-up only saves time: cancel it rather than wait for an MCP
+        # refresh to finish (it may be talking to a slow server).
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+            try:
+                await self._warmup_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._warmup_task = None
         # Background tasks die with the session (sub-agents cannot resume).
         await self.tasks.shutdown()
         # Let tracked housekeeping (old clients / plugins closing) finish, so
@@ -1643,6 +1658,57 @@ class SessionController:
         self._session.current_node_id = recovery.id
 
     # ── Autonomous monitor wake (I-126) ──────────────────────────────────
+
+    def start_warmup(self) -> None:
+        """Run the startup work deferred past the first paint (once).
+
+        Front ends call this once the event loop runs. After a short pause
+        for the first frame it imports the provider SDK and loads the token
+        estimator's tables in a worker thread (the first turn would pay for
+        both), then refreshes the MCP tool lists the engine was built from
+        the cache with. A changed list is announced; it applies from the
+        next engine build.
+        """
+        if self._warmup_task is not None:
+            return
+        self._warmup_task = asyncio.get_running_loop().create_task(
+            self._warmup(), name="startup:warmup"
+        )
+
+    async def _warmup(self) -> None:
+        await asyncio.sleep(_WARMUP_DELAY_S)
+        await asyncio.to_thread(self._prewarm_runtime)
+        for plugin in list(getattr(self.engine, "_loaded_plugins", [])):
+            refresh = getattr(plugin, "refresh_tool_cache", None)
+            if refresh is None:
+                continue
+            try:
+                changed = await refresh()
+            except Exception:  # noqa: BLE001 - a refresh only saves time
+                _LOGGER.warning("MCP tool cache refresh failed", exc_info=True)
+                continue
+            if changed:
+                self.sink.notify(
+                    "info",
+                    "MCP tools changed on "
+                    + ", ".join(changed)
+                    + "; restart (or change any /mcp setting) to load them.",
+                )
+
+    def _prewarm_runtime(self) -> None:
+        """Pay the first turn's one-time costs now (runs in a worker thread)."""
+        from phoson_agent.plugins.summarizer import TokenEstimator
+
+        for prewarm in (
+            self.chat.prewarm,
+            # Per-run tool weight (default encoding) and the compaction gate.
+            TokenEstimator().prewarm,
+            TokenEstimator.for_provider(self.config.provider).prewarm,
+        ):
+            try:
+                prewarm()
+            except Exception:  # noqa: BLE001 - the first turn will retry
+                _LOGGER.debug("Startup prewarm step failed", exc_info=True)
 
     def start_monitor_wake_loop(self) -> None:
         """Start the autonomous wake loop (no-op when disabled/already up).

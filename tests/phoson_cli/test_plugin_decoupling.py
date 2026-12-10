@@ -110,6 +110,9 @@ class TestMcpFallback:
                 "config": {
                     "config_file": str(tmp_path / "mcp.json"),
                     "tool_name_prefix": "mcp",
+                    "tool_cache_file": str(
+                        Path("~/.phoson/cache/mcp-tools.json").expanduser()
+                    ),
                 },
             }
         ]
