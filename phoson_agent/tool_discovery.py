@@ -40,28 +40,25 @@ def _to_definition(tool: AgentTool) -> ToolDefinition:
     )
 
 
-# Tool JSON runs ~3-4 bytes per tiktoken token. Far from the budget the byte
-# count settles the masking gate alone; only a catalog near the budget pays
-# for an exact count, whose BPE table load (~0.15 s) used to sit on the CLI's
-# startup path even when the catalog was 10x over (or far under) the budget.
-_TYPICAL_BYTES_PER_TOKEN = 4
-_CLEAR_MARGIN = 2
-
-
 def _exceeds_budget(tools: list[AgentTool], budget_tokens: int) -> bool:
     """Whether the catalog's token weight is over ``budget_tokens``.
 
-    A token covers at least one byte, so a payload of at most ``budget``
-    bytes is provably within it. A payload more than ``_CLEAR_MARGIN`` times
-    over at the typical ratio is treated as over without counting. Anything
-    between is counted exactly, as before.
+    Two bounds that need no BPE table (whose load, ~0.15 s, used to sit on
+    the CLI's startup path) settle the gate when the catalog is clearly on
+    one side of the budget; only a catalog between them is counted exactly:
+
+    - Every token covers at least one byte: at most ``budget`` bytes fits.
+    - tiktoken's pre-tokenizer never puts two space-separated words in one
+      token, so there are at least as many tokens as words. The schema JSON
+      (``ensure_ascii``) has no raw whitespace but spaces, so ``split()``
+      counts exactly those words. More words than the budget is over it.
     """
     from phoson_agent.plugins.summarizer import tool_schema_text
 
-    size = len(tool_schema_text([_to_definition(t) for t in tools]).encode())
-    if size <= budget_tokens:
+    text = tool_schema_text([_to_definition(t) for t in tools])
+    if len(text.encode()) <= budget_tokens:
         return False
-    if size > budget_tokens * _TYPICAL_BYTES_PER_TOKEN * _CLEAR_MARGIN:
+    if len(text.split()) > budget_tokens:
         return True
     return ToolCatalog._weight(tools) > budget_tokens
 

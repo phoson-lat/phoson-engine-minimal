@@ -320,10 +320,19 @@ def test_small_catalog_is_settled_without_counting(monkeypatch):
 
 def test_far_over_budget_is_settled_without_counting(monkeypatch):
     calls = _count_weights(monkeypatch)
-    hidden = [_tool(f"t{i}", "x" * 200) for i in range(50)]
+    hidden = [_tool(f"t{i}", "word " * 40) for i in range(50)]
     catalog = ToolCatalog([_tool("a")], hidden, budget_tokens=100)
     assert catalog.active is True
     assert calls == []
+
+
+def test_padding_does_not_mask_a_catalog_that_fits(monkeypatch):
+    """Long whitespace runs are few tokens: bytes alone must not mask."""
+    calls = _count_weights(monkeypatch)
+    padded = _tool("mcp_test_read", "Read files." + " " * 1000)
+    catalog = ToolCatalog([_tool("a")], [padded], budget_tokens=150)
+    assert catalog.active is False
+    assert calls  # settled by the exact count
 
 
 def test_near_budget_still_counts_exactly(monkeypatch):
