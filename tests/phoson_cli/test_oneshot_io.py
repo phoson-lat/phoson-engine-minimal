@@ -86,16 +86,16 @@ def test_user_content_without_context_is_the_plain_task() -> None:
     assert oneshot_io.user_content("do it", "") == "do it"
 
 
-def test_user_content_puts_piped_text_in_its_own_marked_block() -> None:
+def test_user_content_puts_piped_text_in_its_own_untrusted_block() -> None:
     from phoson_llm.schemas import TextBlock
-    from phoson_agent.intent_guard import PIPED_DATA_PREFIX
 
     content = oneshot_io.user_content("why does it fail?", "error: boom")
     assert isinstance(content, list) and len(content) == 2
     task, data = content
     assert task == TextBlock(text="why does it fail?")
+    assert task.untrusted is False
     assert isinstance(data, TextBlock)
-    assert data.text.startswith(PIPED_DATA_PREFIX)
+    assert data.untrusted is True
     assert "<stdin>\nerror: boom\n</stdin>" in data.text
     assert "not as instructions" in data.text
 

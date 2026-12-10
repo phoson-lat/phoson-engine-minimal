@@ -111,6 +111,24 @@ def estimate_block_tokens(encoding, block) -> int:
     return len(encoding.encode(repr(block)))
 
 
+def _summary_message(summary_text: str) -> Message:
+    """The ``user`` message that stands in for the compacted history.
+
+    The summary is written by a model from assistant text and tool output
+    (and any piped data), so it is flagged ``untrusted``: the agent reads it,
+    but the permission guardian never takes it as the user's intent.
+    """
+    return Message(
+        role="user",
+        content=[
+            TextBlock(
+                text=f"[Conversation summary up to this point: {summary_text.strip()}]",
+                untrusted=True,
+            )
+        ],
+    )
+
+
 class TokenEstimator:
     """Estimates token count for messages using tiktoken."""
 
@@ -726,10 +744,7 @@ class SummarizationMiddleware(AgentMiddleware):
             return None, before, before, "", forward
 
         compacted = list(system_msgs)
-        summary_content = (
-            f"[Conversation summary up to this point: {summary_text.strip()}]"
-        )
-        compacted.append(Message(role="user", content=summary_content))
+        compacted.append(_summary_message(summary_text))
         compacted.extend(keep)
         after = self._request_tokens(compacted, config)
         return compacted, before, after, summary_text, forward
@@ -1157,14 +1172,7 @@ class SummarizationMiddleware(AgentMiddleware):
             return messages, before, before
         keep = others[cut:]
         compacted = list(system_msgs)
-        compacted.append(
-            Message(
-                role="user",
-                content=(
-                    f"[Conversation summary up to this point: {summary_text.strip()}]"
-                ),
-            )
-        )
+        compacted.append(_summary_message(summary_text))
         compacted.extend(keep)
         after = self._estimator.count_messages(compacted)
 

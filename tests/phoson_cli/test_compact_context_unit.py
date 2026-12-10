@@ -148,7 +148,9 @@ async def test_compact_inflight_splices_engine_history_in_place(tmp_path) -> Non
     # summary message + recent tail (min_keep=4)
     new_len = len(controller.engine._history)
     assert new_len == 1 + 4  # summary + 4 kept
-    assert "Conversation summary" in controller.engine._history[0].content
+    summary = controller.engine._history[0].content
+    assert len(summary) == 1 and summary[0].untrusted
+    assert "Conversation summary" in summary[0].text
 
     # A compaction event was queued for the run-end tree rebase.
     events = controller.summarizer.pop_compact_events()
@@ -314,5 +316,7 @@ async def test_tool_handler_invokes_do_compact_via_context(tmp_path) -> None:
     out = await compact_context.handler(args={}, context=controller.engine.context)
     assert "Compacted" in str(out)
     # The engine history was actually compacted by the injected callable.
-    assert "Conversation summary" in controller.engine._history[0].content
+    summary = controller.engine._history[0].content
+    assert len(summary) == 1 and summary[0].untrusted
+    assert "Conversation summary" in summary[0].text
     assert controller.chat.complete.await_count == 1

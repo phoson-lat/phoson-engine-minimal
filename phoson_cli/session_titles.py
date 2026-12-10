@@ -102,6 +102,8 @@ class SessionTitler:
     #: **omite** (a diferencia de los wake prefixes, que cortan la búsqueda)
     #: porque en un historial compactado los turnos reales vienen detrás, y sin
     #: esto la sesión acababa titulada como "[Conversation summary …]".
+    #: Hoy el resumen llega como bloque ``untrusted`` (se salta arriba); el
+    #: prefijo queda para sesiones guardadas antes, con el resumen en texto.
     _TITLE_MARKER_PREFIXES = ("[Conversation summary",)
 
     def __init__(self, host: "SessionController") -> None:
@@ -145,7 +147,9 @@ class SessionTitler:
                 content
                 if isinstance(content, str)
                 else " ".join(
-                    b.text for b in content if isinstance(b, TextBlock) and b.text
+                    b.text
+                    for b in content
+                    if isinstance(b, TextBlock) and b.text and not b.untrusted
                 )
             ).strip()
             if not text:

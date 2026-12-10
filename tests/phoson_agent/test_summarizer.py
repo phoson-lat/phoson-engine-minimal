@@ -379,9 +379,14 @@ async def test_wrap_llm_call_summary_does_not_leak_prompt() -> None:
         assert "Instructions:" not in str(m.content)
     summary_msgs = [m for m in main_msgs if "Conversation summary" in str(m.content)]
     assert len(summary_msgs) == 1
-    assert str(summary_msgs[0].content) == (
-        "[Conversation summary up to this point: tiny summary]"
-    )
+    # Flagged untrusted: model-written from assistant/tool text, so the
+    # permission guardian must not read it as the user's intent.
+    assert summary_msgs[0].content == [
+        TextBlock(
+            text="[Conversation summary up to this point: tiny summary]",
+            untrusted=True,
+        )
+    ]
 
 
 @pytest.mark.asyncio

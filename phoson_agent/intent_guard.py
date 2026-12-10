@@ -18,9 +18,11 @@ guardian into approving a harmful call. So the context builder here keeps only
   output is untrusted data, so it must never steer the guardian),
 * the environmental-context blocks (``[env: …]``), which are host artifacts,
   not user intent,
-* piped-data blocks (``[piped-data]`` …, from ``cmd | phoson-cli -p "task"``):
-  the user chose to attach them, but their content is written by whatever
-  program produced it, so it is data for the agent, never user intent.
+* untrusted text blocks (``TextBlock(untrusted=True)``): text that sits in a
+  user message but that the user did not write — data piped in with
+  ``cmd | phoson-cli -p "task"``, and compaction summaries, which are built
+  from assistant and tool output. The flag is provenance set by the host,
+  not a text marker, so no user or tool text can switch it on or off.
 
 Design contract — the guardian is a *tightening* layer:
 
@@ -73,11 +75,6 @@ GuardClassifier = Callable[[list[Message]], Awaitable[str]]
 #: duplicated here to avoid importing the middleware module for one constant).
 _ENV_CONTEXT_PREFIX = "[env: "
 
-#: Opening of a text block that carries data piped into the CLI alongside the
-#: task. The agent reads it; the guardian never counts it as user intent. A
-#: user text that happens to start with it is only hidden from the guardian,
-#: which can tighten a verdict but never loosen one.
-PIPED_DATA_PREFIX = "[piped-data]"
 
 #: Default system prompt for the guardian. Deliberately terse and explicit
 #: about the output contract; the host may override it.
@@ -173,9 +170,9 @@ def is_genuine_user_turn(message: Message) -> bool:
 def _message_text(message: Message) -> str:
     """Flatten a message to plain text.
 
-    Images and other non-text blocks are dropped, and so are piped-data
-    blocks (:data:`PIPED_DATA_PREFIX`): producer-controlled text must not
-    reach the guardian as if the user had written it.
+    Images and other non-text blocks are dropped, and so are untrusted text
+    blocks (``TextBlock.untrusted``): text the user did not write must not
+    reach the guardian as if they had.
     """
     content = message.content
     if isinstance(content, str):
@@ -183,7 +180,7 @@ def _message_text(message: Message) -> str:
     parts = [
         block.text
         for block in content
-        if isinstance(block, TextBlock) and not block.text.startswith(PIPED_DATA_PREFIX)
+        if isinstance(block, TextBlock) and not block.untrusted
     ]
     return "\n".join(parts)
 
@@ -270,7 +267,6 @@ __all__ = [
     "GUARD_UNSURE",
     "GuardClassifier",
     "GuardDecision",
-    "PIPED_DATA_PREFIX",
     "VALID_GUARD_VERDICTS",
     "build_guard_context",
     "build_guard_messages",

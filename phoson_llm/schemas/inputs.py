@@ -19,9 +19,18 @@ type JsonSchema = dict[str, Any]
 
 @dataclass
 class TextBlock:
-    """Plain text content block for messages."""
+    """Plain text content block for messages.
+
+    ``untrusted`` records *provenance*, not content: the text sits in a user
+    message but was not written by the user — data piped into the CLI, or a
+    compaction summary built from assistant and tool output. The model reads
+    it like any text; the permission guardian never counts it as the user's
+    intent. It is a flag the host sets, so nothing a user or a tool *writes*
+    can turn it on or off.
+    """
 
     text: str
+    untrusted: bool = False
 
 
 @dataclass
