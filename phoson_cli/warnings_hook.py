@@ -31,7 +31,31 @@ from collections.abc import Callable
 #: ``Renderer.print_warn``; one-shot explicitly installs a stderr/JSON diagnostic
 #: printer before loading configuration.
 def _default_notice_printer(line: str) -> None:
-    print(f"  ⚠ {line}")
+    try:
+        print(f"  ⚠ {line}")
+    except UnicodeEncodeError:
+        # A legacy console code page (cp1252 on Windows) has no "⚠".
+        print(f"  ! {_ascii(line)}")
+
+
+def _ascii(text: str) -> str:
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def _notify(text: str) -> None:
+    """Hand ``text`` to the notice printer; a warning must never raise.
+
+    The hooks run inside whatever code emitted the warning (an import, a
+    tool call): an encoding error here used to surface there instead, e.g.
+    a plugin failing to import on a cp1252 Windows console.
+    """
+    try:
+        notice_printer(text)
+    except UnicodeEncodeError:
+        try:
+            notice_printer(_ascii(text))
+        except UnicodeEncodeError:
+            pass
 
 
 #: Mutable printer the hooks call. See module docstring for why it's a module global.
@@ -145,7 +169,7 @@ def _hooked_showwarning(
         if _fullscreen_notice_printer is not None:
             _fullscreen_notice_printer(f"{category.__name__}: {_one_line(message)}")
         return
-    notice_printer(f"{category.__name__}: {_one_line(message)}")
+    _notify(f"{category.__name__}: {_one_line(message)}")
 
 
 class _PhosonNoticeHandler(logging.Handler):
@@ -167,7 +191,7 @@ class _PhosonNoticeHandler(logging.Handler):
             if _fullscreen_notice_printer is not None:
                 _fullscreen_notice_printer(_record_message(record))
             return
-        notice_printer(_record_message(record))
+        _notify(_record_message(record))
 
 
 def capture_warnings() -> Callable[[], None]:
