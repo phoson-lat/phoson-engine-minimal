@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from phoson_plugin_mcp._plugin import MCP_AVAILABLE, MCPPlugin
-from phoson_plugin_mcp._tool_cache import MAX_AGE_S, ToolListCache, server_digest
+from phoson_plugin_mcp._tool_cache import MAX_AGE_S, ToolListCache, entry_key
 
 SPEC = {"command": "npx", "args": ["-y", "server"], "env": {"TOKEN": "t"}}
 TOOLS = [{"name": "read", "inputSchema": {"type": "object"}}]
@@ -35,7 +35,7 @@ def test_missing_file_is_empty(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "content", ["not json", "[]", '{"version": 999, "servers": {}}']
+    "content", ["not json", "[]", '{"version": 999, "entries": {}}']
 )
 def test_unusable_file_is_a_miss(tmp_path, content):
     path = tmp_path / "c.json"
@@ -75,7 +75,7 @@ def test_expired_entries_are_ignored_and_dropped(tmp_path):
     clock.now += MAX_AGE_S + 1
     assert cache.load({"old": SPEC}) == {}
     cache.store({"new": (SPEC, TOOLS)})
-    assert set(json.loads(path.read_text())["servers"]) == {"new"}
+    assert set(json.loads(path.read_text())["entries"]) == {entry_key("new", SPEC)}
 
 
 def test_clock_going_backwards_is_a_miss(tmp_path):
@@ -91,13 +91,32 @@ def test_file_keeps_no_settings(tmp_path):
     ToolListCache(path).store({"s": (SPEC, TOOLS)})
     text = path.read_text()
     assert "TOKEN" not in text and "npx" not in text
-    assert json.loads(text)["servers"]["s"]["digest"] == server_digest(SPEC)
+    assert set(json.loads(text)["entries"]) == {entry_key("s", SPEC)}
+
+
+def test_entries_are_per_server_name(tmp_path):
+    cache = ToolListCache(tmp_path / "c.json")
+    cache.store({"s": (SPEC, TOOLS)})
+    assert cache.load({"other": SPEC}) == {}
+
+
+def test_two_identities_of_one_name_coexist(tmp_path):
+    """Alternating projects must not overwrite each other's entry."""
+    cache = ToolListCache(tmp_path / "c.json")
+    a = {**SPEC, "__phoson_project_root__": "/p/a"}
+    b = {**SPEC, "__phoson_project_root__": "/p/b"}
+    other = [{"name": "write", "inputSchema": {"type": "object"}}]
+    cache.store({"s": (a, TOOLS)})
+    cache.store({"s": (b, other)})
+    assert cache.load({"s": a}) == {"s": TOOLS}
+    assert cache.load({"s": b}) == {"s": other}
 
 
 def test_unwritable_location_is_silent(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("")
-    ToolListCache(blocker / "c.json").store({"s": (SPEC, TOOLS)})  # no raise
+    assert ToolListCache(blocker / "c.json").store({"s": (SPEC, TOOLS)}) is False
+    assert ToolListCache(tmp_path / "ok.json").store({"s": (SPEC, TOOLS)}) is True
 
 
 # ── MCPPlugin with the cache ─────────────────────────────────────────────
@@ -271,3 +290,83 @@ class TestPluginCache:
         listings["a"] = RuntimeError("down")
         assert asyncio.run(plugin.refresh_tool_cache()) == []
         assert ToolListCache(cache_file).load({"a": {"command": "x"}})
+
+    def test_unconvertible_cached_tool_falls_back_to_discovery(self, tmp_path):
+        """A cached tool that cannot be converted costs one live discovery."""
+        cache_file = tmp_path / "cache.json"
+        listings = {"a": _remote("one"), "b": _remote("two")}
+        calls: list[str] = []
+        _plugin(
+            cache_file, {"a": {"command": "x"}, "b": {"command": "y"}}, listings, calls
+        )._load_tools_from_servers()
+
+        plugin = _plugin(
+            cache_file, {"a": {"command": "x"}, "b": {"command": "y"}}, listings, calls
+        )
+        real = plugin._agent_tools_from_remote_tools
+        converted: list[str] = []
+
+        def flaky(server_name, remote):
+            converted.append(server_name)
+            if server_name == "a" and converted.count("a") == 1:
+                raise TypeError("unhashable schema")
+            return real(server_name, remote)
+
+        plugin._agent_tools_from_remote_tools = flaky
+        calls.clear()
+        plugin._load_tools_from_servers()
+        assert calls == ["a"]
+        assert [t.name for t in plugin.get_tools()] == ["mcp_a_one", "mcp_b_two"]
+
+    def test_refresh_does_not_announce_lists_it_could_not_save(
+        self, tmp_path, monkeypatch
+    ):
+        cache_file = tmp_path / "cache.json"
+        servers = {"a": {"command": "x"}}
+        listings = {"a": _remote("one")}
+        calls: list[str] = []
+        _plugin(cache_file, servers, listings, calls)._load_tools_from_servers()
+
+        plugin = _plugin(cache_file, servers, listings, calls)
+        plugin._load_tools_from_servers()
+        listings["a"] = _remote("one", "new")
+        monkeypatch.setattr(ToolListCache, "store", lambda self, updates: False)
+        assert asyncio.run(plugin.refresh_tool_cache()) == []
+
+    def test_project_servers_are_cached_per_project(self, tmp_path):
+        cache_file = tmp_path / "cache.json"
+        servers = {"local": {"command": "python", "args": ["server.py"]}}
+        calls: list[str] = []
+
+        def start(root: str, names: tuple[str, ...]):
+            plugin = _plugin(cache_file, servers, {"local": _remote(*names)}, calls)
+            plugin._project_roots = {"local": Path(root)}
+            plugin._load_tools_from_servers()
+            return [t.name for t in plugin.get_tools()]
+
+        assert start("/p/a", ("from_a",)) == ["mcp_local_from_a"]
+        assert start("/p/b", ("from_b",)) == ["mcp_local_from_b"]
+        calls.clear()
+        assert start("/p/a", ("changed",)) == ["mcp_local_from_a"]  # cached
+        assert start("/p/b", ("changed",)) == ["mcp_local_from_b"]
+        assert calls == []
+
+    def test_initialize_records_the_root_of_project_servers(
+        self, tmp_path, monkeypatch
+    ):
+        from phoson_plugin_mcp._plugin import approve_project_mcp
+
+        project = tmp_path / "project"
+        (project / ".phoson").mkdir(parents=True)
+        spec = {"command": "python", "args": ["server.py"]}
+        (project / ".phoson" / "mcps.json").write_text(
+            json.dumps({"mcpServers": {"local": spec}})
+        )
+        approve_project_mcp(project, "local", spec)
+        monkeypatch.chdir(project)
+
+        calls: list[str] = []
+        plugin = _plugin(tmp_path / "cache.json", {}, {"local": _remote("t")}, calls)
+        plugin.initialize()
+        assert calls == ["local"]
+        assert plugin._project_roots == {"local": project.resolve()}

@@ -308,8 +308,8 @@ tools changed, you get a notice, and the new tools load at the next start or
 after any `/mcp` change. A saved list is ignored if it is more than a day old
 or if you changed how the server is reached (`command`, `args`, `env`, `url`,
 `headers`). Changing `enabled`, a tool toggle, `hints` or `startup_timeout`
-keeps it.
-Delete the file to force a full discovery.
+keeps it. A project server (`.phoson/mcps.json`) has its own list in each
+project. Delete the file to force a full discovery.
 
 ## 🔌 Transport Types
 

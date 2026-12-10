@@ -561,6 +561,9 @@ class MCPPlugin(Plugin):
         self._cached_dumps: dict[str, list[dict]] = {}
         # Raw lists from the latest discovery, for the cache.
         self._discovered_remote: dict[str, list[Any]] = {}
+        # Servers that came from a project's ``.phoson/mcps.json``, with the
+        # project root: part of their cache identity (see ``_cache_specs``).
+        self._project_roots: dict[str, Path] = {}
 
     @property
     def name(self) -> str:
@@ -636,6 +639,8 @@ class MCPPlugin(Plugin):
                             self.config_file,
                         )
                     self.servers[name] = spec
+                    if is_project_file and project_root is not None:
+                        self._project_roots[name] = project_root
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in {path}: {e}") from e
         except Exception as e:
@@ -685,7 +690,9 @@ class MCPPlugin(Plugin):
         outcomes: dict[str, list[AgentTool] | BaseException] = {}
         self._cached_dumps = {}
         if self._tool_cache is not None:
-            for name, dumps in self._tool_cache.load(dict(enabled)).items():
+            for name, dumps in self._tool_cache.load(
+                self._cache_specs(enabled)
+            ).items():
                 tools = self._agent_tools_from_dumps(name, dumps)
                 if tools is not None:
                     outcomes[name] = tools
@@ -725,15 +732,20 @@ class MCPPlugin(Plugin):
     def _agent_tools_from_dumps(
         self, server_name: str, dumps: list[dict]
     ) -> list[AgentTool] | None:
-        """Rebuild a cached tool list; ``None`` when it no longer parses."""
+        """Rebuild a cached tool list; ``None`` (a cache miss) when it fails.
+
+        Conversion is guarded too: the cache keeps disabled tools, and one
+        that turns out unconvertible once enabled must cost a live discovery
+        of its server, as it would without the cache, not the whole plugin.
+        """
         from mcp.types import Tool
 
         try:
             remote = [Tool.model_validate(dump) for dump in dumps]
-        except Exception:  # noqa: BLE001 - a stale format means a cache miss
+            return self._agent_tools_from_remote_tools(server_name, remote)
+        except Exception:  # noqa: BLE001 - unusable entry: rediscover
             logger.debug("Ignoring unusable cached tools of %r", server_name)
             return None
-        return self._agent_tools_from_remote_tools(server_name, remote)
 
     @staticmethod
     def _dump_remote_tools(remote: list[Any]) -> list[dict] | None:
@@ -746,12 +758,32 @@ class MCPPlugin(Plugin):
         except Exception:  # noqa: BLE001 - not an SDK model: do not cache
             return None
 
+    def _cache_specs(
+        self, servers: list[tuple[str, dict[str, Any]]]
+    ) -> dict[str, dict[str, Any]]:
+        """Each server's settings as the cache identifies them.
+
+        A project server's command may be relative to its project (``python
+        server.py``): the same name and settings in two projects run two
+        different servers, so the project root joins their identity.
+        """
+        specs: dict[str, dict[str, Any]] = {}
+        for name, config in servers:
+            root = self._project_roots.get(name)
+            specs[name] = (
+                {**config, "__phoson_project_root__": str(root)} if root else config
+            )
+        return specs
+
     def _save_discovered(
         self,
         servers: list[tuple[str, dict[str, Any]]],
         results: list[Any],
-    ) -> dict[str, list[dict]]:
-        """Cache the lists just discovered; return them by server name."""
+    ) -> tuple[dict[str, list[dict]], bool]:
+        """Cache the lists just discovered.
+
+        Returns them by server name, and whether they were saved.
+        """
         fresh: dict[str, list[dict]] = {}
         for (name, _config), outcome in zip(servers, results, strict=True):
             remote = self._discovered_remote.pop(name, None)
@@ -760,12 +792,13 @@ class MCPPlugin(Plugin):
             dumps = self._dump_remote_tools(remote)
             if dumps is not None:
                 fresh[name] = dumps
-        if self._tool_cache is not None and fresh:
-            specs = dict(servers)
-            self._tool_cache.store(
+        saved = False
+        if self._tool_cache is not None:
+            specs = self._cache_specs(servers)
+            saved = self._tool_cache.store(
                 {name: (specs[name], dumps) for name, dumps in fresh.items()}
             )
-        return fresh
+        return fresh, saved
 
     async def refresh_tool_cache(self) -> list[str]:
         """Re-discover the servers that started from the cache; save the lists.
@@ -792,7 +825,11 @@ class MCPPlugin(Plugin):
                     name,
                     _describe_discovery_error(outcome),
                 )
-        fresh = await asyncio.to_thread(self._save_discovered, servers, results)
+        fresh, saved = await asyncio.to_thread(self._save_discovered, servers, results)
+        if not saved:
+            # The next build would load the old lists: announcing a change
+            # it would not pick up only misleads.
+            return []
         return [name for name, dumps in fresh.items() if dumps != cached.get(name)]
 
     async def _discover_all(
