@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.68.1 (2026-12-10)
+
+Restores the Windows binary, missing from v0.68.0.
+
+### Fix
+
+- **cli**: a warning no longer crashes the code that emitted it on a legacy Windows console (cp1252): notices fall back to ASCII when the console cannot encode them. In v0.68.0 this made the SSH plugin fail to import in the Windows binary, so the release shipped without it. ([#335](https://github.com/phoson-lat/phoson-engine-minimal/pull/335))
+- **ssh**: hide asyncssh's DSA deprecation warning (cryptography 51), shown on every start and not actionable. ([#335](https://github.com/phoson-lat/phoson-engine-minimal/pull/335))
+
 ## v0.68.0 (2026-12-10)
 
 Phoson now works as a step in shell pipelines, and the permission guardian tells your words apart from text you did not write. Dependencies are upgraded to the new OpenAI and Anthropic SDKs.
