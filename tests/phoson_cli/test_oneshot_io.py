@@ -125,49 +125,105 @@ def test_wait_notice_does_not_fire_for_a_fast_pipe() -> None:
     assert not fired.is_set()
 
 
+def _letters(size: int) -> str:
+    return "".join(chr(ord("a") + i % 26) for i in range(size))
+
+
+def _ragged(size: int, seed: int) -> str:
+    """Text with whitespace runs of every length, including at the end."""
+    import random
+
+    rng = random.Random(seed)
+    parts: list[str] = []
+    total = 0
+    while total < size:
+        if rng.random() < 0.5:
+            piece = "".join(rng.choice("abcXYZ:/") for _ in range(rng.randint(1, 40)))
+        else:
+            piece = "".join(rng.choice(" \n\t\r") for _ in range(rng.randint(1, 300)))
+        parts.append(piece)
+        total += len(piece)
+    return "".join(parts)[:size]
+
+
 @pytest.mark.parametrize(
-    "size",
-    [0, 1, 99, 100, 101, 250, 1000, 70_000, 300_000],
+    "text",
+    [
+        "",
+        "   \n\n\t ",
+        "abc",
+        "abc\n\n\n",
+        _letters(99),
+        _letters(100) + "\n" * 500,
+        _letters(1000),
+        _letters(1000) + " " * 5000,
+        " " * 5000 + "end",
+        "x" * 1000 + "\nFAILED\n" + "\n" * 2000,
+        "\n" * 3000 + "only" + "\n" * 3000,
+        *[_ragged(size, seed) for size in (150, 900, 20_000) for seed in range(3)],
+    ],
 )
 @pytest.mark.parametrize("chunk", [1, 7, 64, 65_536])
-def test_chunked_read_matches_clipping_the_whole_input(
-    monkeypatch, size: int, chunk: int
+def test_chunked_read_matches_clipping_the_stripped_input(
+    monkeypatch, text: str, chunk: int
 ) -> None:
-    text = "".join(chr(ord("a") + i % 26) for i in range(size))
-    limit = 100
     monkeypatch.setattr(oneshot_io, "_CHUNK_CHARS", chunk)
-    expected = oneshot_io.clip_context(text, limit=limit)
-    assert oneshot_io.read_piped_context(_FakeStdin(text), limit=limit) == expected
+    expected = oneshot_io.clip_context(text.rstrip(), limit=100)
+    assert oneshot_io.read_piped_context(_FakeStdin(text), limit=100) == expected
 
 
-def test_chunked_read_keeps_memory_bounded(monkeypatch) -> None:
-    """A huge stream never accumulates past ~3x the limit."""
-    limit = 1_000
-    largest = 0
+def test_last_error_line_survives_trailing_blank_lines() -> None:
+    """The reviewer's case: the failure is followed by a flood of newlines."""
+    text = "x" * 100_000 + "\nFAILED\n" + "\n" * 200_000
+    # Stripped, it fits the limit: attached whole, nothing omitted.
+    assert oneshot_io.read_piped_context(_FakeStdin(text)) == (text.rstrip(), 0)
 
-    class _Endless:
-        sent = 0
+    # Longer than the limit even stripped: clipped, the error line kept.
+    text = "x" * 300_000 + "\nFAILED\n" + "\n" * 200_000
+    clipped, omitted = oneshot_io.read_piped_context(_FakeStdin(text))
+    assert clipped.endswith("\nFAILED")
+    assert omitted == len(text.rstrip()) - oneshot_io.MAX_PIPED_CHARS
 
-        def read(self, size: int = -1) -> str:
-            if self.sent >= 2_000_000:
-                return ""
-            self.sent += size
-            return "z" * size
 
-    real_join = oneshot_io._join
+def test_oversized_whitespace_only_input_reads_as_empty() -> None:
+    assert oneshot_io.read_piped_context(_FakeStdin(" \n" * 300_000)) == ("", 0)
 
-    def spy_join(head: str, tail: str, omitted: int) -> str:
-        nonlocal largest
-        largest = max(largest, len(head) + len(tail))
-        return real_join(head, tail, omitted)
 
-    monkeypatch.setattr(oneshot_io, "_CHUNK_CHARS", 512)
-    monkeypatch.setattr(oneshot_io, "_join", spy_join)
-    stream = _Endless()
-    text, omitted = oneshot_io.read_piped_context(stream, limit=limit)
-    assert omitted == stream.sent - limit
-    assert largest == limit
-    assert "characters omitted" in text
+class _Generated:
+    """A stream that produces *total* characters on the fly (no big buffer)."""
+
+    def __init__(self, total: int, pattern: str) -> None:
+        self.left = total
+        self.pattern = pattern
+
+    def read(self, size: int = -1) -> str:
+        size = min(size, self.left)
+        self.left -= size
+        reps = size // len(self.pattern) + 1
+        return (self.pattern * reps)[:size]
+
+
+@pytest.mark.parametrize("pattern", ["abcdefgh", "err\n\n\n\n  \t "])
+def test_peak_memory_does_not_grow_with_the_input(monkeypatch, pattern) -> None:
+    import tracemalloc
+
+    limit = 10_000
+    monkeypatch.setattr(oneshot_io, "_CHUNK_CHARS", 4_096)
+
+    def peak(total: int) -> int:
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            oneshot_io.read_piped_context(_Generated(total, pattern), limit=limit)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    small, large = peak(1_000_000), peak(16_000_000)
+    # Holding the whole input would need >= 16 MB; the windows need a few
+    # times the limit plus one chunk, whatever the input size.
+    assert large < 200_000
+    assert large < small * 2
 
 
 def test_wait_notice_is_silent_off_a_terminal() -> None:

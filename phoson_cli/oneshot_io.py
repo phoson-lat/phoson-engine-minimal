@@ -89,6 +89,75 @@ def clip_context(text: str, limit: int = MAX_PIPED_CHARS) -> tuple[str, int]:
 _CHUNK_CHARS = 65_536
 
 
+class _Window:
+    """Bounded view of a stream: the first *head_limit* characters plus a
+    rolling tail of *tail_limit*, with a count of what fell out between.
+
+    Memory stays under ``head_limit + 2 * tail_limit`` plus one chunk.
+    """
+
+    def __init__(self, head_limit: int, tail_limit: int) -> None:
+        self.head_limit = head_limit
+        self.tail_limit = tail_limit
+        self.head = ""
+        self.rest: list[str] = []  # everything after the head, trimmed
+        self.rest_len = 0
+        self.omitted = 0
+
+    @property
+    def empty(self) -> bool:
+        return not self.head and not self.rest_len
+
+    def head_room(self) -> int:
+        """Characters the head can still take (0 once anything is in rest)."""
+        return 0 if self.rest_len else self.head_limit - len(self.head)
+
+    def feed(self, text: str) -> None:
+        take = min(self.head_room(), len(text))
+        if take:
+            self.head += text[:take]
+            text = text[take:]
+        if not text:
+            return
+        self.rest.append(text)
+        self.rest_len += len(text)
+        # Over the budget: drop from the front of ``rest``, keeping the tail.
+        # Trim only past twice the tail so joining stays amortized.
+        if (
+            len(self.head) + self.rest_len > self.head_limit + self.tail_limit
+            and self.rest_len > 2 * self.tail_limit
+        ):
+            joined = "".join(self.rest)
+            self.omitted += len(joined) - self.tail_limit
+            self.rest = [joined[-self.tail_limit :]]
+            self.rest_len = self.tail_limit
+
+    def skip(self, count: int) -> None:
+        """Record *count* characters that passed through unseen.
+
+        Only valid once the head is full: everything held in ``rest`` comes
+        before the skipped run, so it can no longer be part of the tail.
+        """
+        if count:
+            self.omitted += self.rest_len + count
+            self.rest = []
+            self.rest_len = 0
+
+    def absorb(self, other: "_Window") -> None:
+        """Append the stream *other* saw, as if it had been fed here."""
+        self.feed(other.head)
+        self.skip(other.omitted)
+        self.feed("".join(other.rest))
+
+    def result(self) -> tuple[str, int]:
+        tail = "".join(self.rest)
+        omitted = self.omitted
+        if len(self.head) + len(tail) > self.head_limit + self.tail_limit:
+            omitted += len(tail) - self.tail_limit
+            tail = tail[-self.tail_limit :]
+        return _join(self.head, tail, omitted), omitted
+
+
 def read_piped_context(
     stream: Any = None,
     *,
@@ -98,9 +167,14 @@ def read_piped_context(
 ) -> tuple[str, int]:
     """Read *stream* (default ``sys.stdin``) until EOF, keeping at most *limit*.
 
-    The stream is read in chunks and only the head and a rolling tail are
-    kept, so memory stays bounded however much is piped. Returns
-    ``(text, omitted)`` exactly like :func:`clip_context` on the whole input.
+    Returns ``(text, omitted)`` equal to ``clip_context(whole.rstrip())``:
+    trailing whitespace is dropped *before* the head and tail are chosen, so
+    output that ends in blank lines still keeps its last real line (often
+    the error). The stream is read in chunks and only bounded windows are
+    kept, so memory does not grow with the input.
+
+    Whitespace after the last non-whitespace character is held in its own
+    window and joins the text only if more non-whitespace follows.
 
     *on_wait* runs once, from a timer thread, if the read is still blocked
     after *wait_seconds* — used to tell the user that phoson-cli is waiting
@@ -109,10 +183,8 @@ def read_piped_context(
     """
     stream = sys.stdin if stream is None else stream
     head_limit, tail_limit = _split(limit)
-    head = ""
-    rest: list[str] = []  # everything after the head, trimmed as it grows
-    rest_len = 0
-    omitted = 0
+    text = _Window(head_limit, tail_limit)
+    pending = _Window(text.head_room(), tail_limit)  # trailing whitespace
     timer: threading.Timer | None = None
     if on_wait is not None:
         timer = threading.Timer(wait_seconds, on_wait)
@@ -125,29 +197,17 @@ def read_piped_context(
                 raise ValueError("stdin did not return text")
             if not chunk:
                 break
-            if len(head) < head_limit and not rest:
-                take = head_limit - len(head)
-                head += chunk[:take]
-                chunk = chunk[take:]
-                if not chunk:
-                    continue
-            rest.append(chunk)
-            rest_len += len(chunk)
-            # Over the limit: drop from the front of ``rest``, keeping the
-            # tail. Trim only past twice the tail so the join is amortized.
-            if len(head) + rest_len > limit and rest_len > 2 * tail_limit:
-                joined = "".join(rest)
-                omitted += len(joined) - tail_limit
-                rest = [joined[-tail_limit:]]
-                rest_len = tail_limit
+            content = len(chunk.rstrip())
+            if content:
+                if not pending.empty:
+                    text.absorb(pending)
+                text.feed(chunk[:content])
+                pending = _Window(text.head_room(), tail_limit)
+            pending.feed(chunk[content:])
     finally:
         if timer is not None:
             timer.cancel()
-    tail = "".join(rest)
-    if len(head) + len(tail) > limit:
-        omitted += len(tail) - tail_limit
-        tail = tail[-tail_limit:]
-    return _join(head, tail, omitted), omitted
+    return text.result()
 
 
 def attach_context(task: str, context: str) -> str:

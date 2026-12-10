@@ -679,9 +679,12 @@ class MCPPlugin(Plugin):
         )
         for (server_name, _config), outcome in zip(enabled, results, strict=True):
             if isinstance(outcome, BaseException):
+                # stderr: stdout belongs to the answer (one-shot prints it, and
+                # ``--json`` promises exactly one JSON object there).
                 print(
                     "Warning: Failed to discover tools from MCP server "
-                    f"'{server_name}': {_describe_discovery_error(outcome)}"
+                    f"'{server_name}': {_describe_discovery_error(outcome)}",
+                    file=sys.stderr,
                 )
                 continue
             self.tools_cache.extend(outcome)
