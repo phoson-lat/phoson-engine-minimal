@@ -111,21 +111,30 @@ def estimate_block_tokens(encoding, block) -> int:
     return len(encoding.encode(repr(block)))
 
 
-def _summary_message(summary_text: str) -> Message:
-    """The ``user`` message that stands in for the compacted history.
+def _untrusted_user_message(text: str) -> Message:
+    """A ``user`` message the host writes in place of compacted history.
 
-    The summary is written by a model from assistant text and tool output
-    (and any piped data), so it is flagged ``untrusted``: the agent reads it,
-    but the permission guardian never takes it as the user's intent.
+    Every message compaction puts back into the history goes through here.
+    Its text is not the user's words — a summary is written by a model from
+    assistant text and tool output (and any piped data) — so it is flagged
+    ``untrusted``: the agent reads it, but the permission guardian never
+    takes it as the user's intent.
     """
-    return Message(
-        role="user",
-        content=[
-            TextBlock(
-                text=f"[Conversation summary up to this point: {summary_text.strip()}]",
-                untrusted=True,
-            )
-        ],
+    return Message(role="user", content=[TextBlock(text=text, untrusted=True)])
+
+
+def _summary_message(summary_text: str) -> Message:
+    """The message that stands in for the history a normal compaction folded."""
+    return _untrusted_user_message(
+        f"[Conversation summary up to this point: {summary_text.strip()}]"
+    )
+
+
+def _emergency_summary_message(summary_text: str) -> Message:
+    """The message that stands in for the history an emergency compaction folded."""
+    return _untrusted_user_message(
+        "[Emergency compaction — conversation summary up to this point: "
+        f"{summary_text.strip()}]"
     )
 
 
@@ -990,15 +999,7 @@ class SummarizationMiddleware(AgentMiddleware):
 
         if not failed and summary_text.strip():
             compacted = list(system_msgs)
-            compacted.append(
-                Message(
-                    role="user",
-                    content=(
-                        f"[Emergency compaction — conversation summary up to "
-                        f"this point: {summary_text.strip()}]"
-                    ),
-                )
-            )
+            compacted.append(_emergency_summary_message(summary_text))
             compacted.extend(keep)
             return compacted, len(summary_text)
 
@@ -1008,13 +1009,10 @@ class SummarizationMiddleware(AgentMiddleware):
         dropped = len(to_summarize)
         compacted = list(system_msgs)
         compacted.append(
-            Message(
-                role="user",
-                content=(
-                    f"[Emergency compaction — {dropped} older message(s) were "
-                    "dropped to fit the model's context window; the summary "
-                    "call failed.]"
-                ),
+            _untrusted_user_message(
+                f"[Emergency compaction — {dropped} older message(s) were "
+                "dropped to fit the model's context window; the summary "
+                "call failed.]"
             )
         )
         compacted.extend(keep)
