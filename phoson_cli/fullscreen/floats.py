@@ -9,11 +9,12 @@ untouched, and ``keys.py`` can still resolve them by name.
 """
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from collections.abc import Callable, Sequence, Coroutine
 
 from prompt_toolkit.widgets import Frame, TextArea
 from prompt_toolkit.layout.layout import FocusableElement
+from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.containers import Float, HSplit, Window
 from prompt_toolkit.key_binding.key_bindings import KeyBindings
@@ -24,6 +25,13 @@ from ..pickers import BasePicker
 
 #: Script lines shown in a permission card before the rest is elided.
 CARD_MAX_LINES = 40
+
+
+def _text(render: Any) -> AnyFormattedText:
+    """Our renderers return ``list[tuple[str, str]]``: valid formatted text,
+    but prompt-toolkit (>= 3.0.53) types it as the invariant
+    ``StyleAndTextTuples``, so the checker needs the hand-off spelled out."""
+    return cast(AnyFormattedText, render)
 
 
 def bash_card_rows(command: str, *, title: str | None = None) -> list[tuple[str, str]]:
@@ -250,7 +258,7 @@ class FloatsController:
 
         window = Window(
             content=FormattedTextControl(
-                lambda: bash_card_rows(command, title=title),
+                _text(lambda: bash_card_rows(command, title=title)),
                 focusable=True,
             ),
             always_hide_cursor=True,
@@ -317,7 +325,7 @@ class FloatsController:
             return lines
 
         window = Window(
-            content=FormattedTextControl(content, focusable=True),
+            content=FormattedTextControl(_text(content), focusable=True),
             always_hide_cursor=True,
         )
         float_ = Float(content=Frame(window), left=4, right=4, top=4, bottom=4)
@@ -409,7 +417,7 @@ class FloatsController:
         kb.add("c-c")(lambda event: result_future.set_result(None))  # noqa: ARG005
         validation_window = Window(
             content=FormattedTextControl(
-                self._form_error_content,
+                _text(self._form_error_content),
                 focusable=not areas,
             ),
             height=1,
@@ -682,7 +690,7 @@ class FloatsController:
             return lines
 
         content_window = Window(
-            content=FormattedTextControl(content, focusable=True),
+            content=FormattedTextControl(_text(content), focusable=True),
             always_hide_cursor=True,
         )
         widgets: list[Any] = [content_window]

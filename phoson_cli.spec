@@ -47,6 +47,11 @@ for pkg in (
     "anthropic",
     "openai",
     "httpx",
+    # openai>=3 / anthropic>=2 ship on httpx2 (with httpcore2 and truststore),
+    # which loads some modules through an import alias the analysis misses.
+    "httpx2",
+    "httpcore2",
+    "truststore",
     "tiktoken",
     "rich",
     "prompt_toolkit",

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from pathlib import Path
 
 if TYPE_CHECKING:
-    import httpx
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -639,9 +639,19 @@ DEFAULT_LLM_READ_TIMEOUT_S = 300.0
 SDK_MAX_RETRIES = 1
 
 
-def sdk_timeout() -> "httpx.Timeout":
-    """Timeouts for the vendor SDK clients (Anthropic, OpenAI-compatible)."""
-    import httpx
+def sdk_timeout(timeout_cls: Any = None) -> Any:
+    """Timeouts for the vendor SDK clients (Anthropic, OpenAI-compatible).
+
+    Pass the SDK's own ``Timeout`` (``openai.Timeout``, ``anthropic.Timeout``):
+    the SDKs moved from ``httpx`` to ``httpx2`` (openai 3, anthropic 2) and
+    reject the other library's class, so the caller names the one its SDK
+    re-exports. Without it, ``httpx2`` is used when installed, else ``httpx``.
+    """
+    if timeout_cls is None:
+        try:
+            from httpx2 import Timeout as timeout_cls
+        except ImportError:
+            from httpx import Timeout as timeout_cls
 
     raw = os.environ.get("PHOSON_LLM_READ_TIMEOUT", "")
     try:
@@ -650,4 +660,4 @@ def sdk_timeout() -> "httpx.Timeout":
         read = DEFAULT_LLM_READ_TIMEOUT_S
     if read <= 0:
         read = DEFAULT_LLM_READ_TIMEOUT_S
-    return httpx.Timeout(read, connect=15.0, write=60.0, pool=30.0)
+    return timeout_cls(read, connect=15.0, write=60.0, pool=30.0)

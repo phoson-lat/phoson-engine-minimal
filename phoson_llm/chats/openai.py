@@ -9,7 +9,7 @@ by the shared loop.
 import os
 from collections.abc import AsyncIterator
 
-from openai import AsyncOpenAI
+from openai import Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.pricing import calculate_cost
@@ -69,7 +69,7 @@ class OpenAIChat(BaseLLMChat):
         self._client = AsyncOpenAI(
             api_key=api_key or os.environ.get("OPENAI_API_KEY", ""),
             base_url=base_url,
-            timeout=sdk_timeout(),
+            timeout=sdk_timeout(Timeout),
             max_retries=SDK_MAX_RETRIES,
         )
 

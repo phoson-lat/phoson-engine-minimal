@@ -18,6 +18,7 @@ or extra actions register additional handlers via
 ``BasePicker.bind(key, handler)``.
 """
 
+from typing import cast
 from collections.abc import Callable
 
 from prompt_toolkit.styles import Style
@@ -25,6 +26,7 @@ from prompt_toolkit.widgets import Frame
 from prompt_toolkit.application import Application
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout.layout import Layout
+from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.containers import Float, HSplit, Window
 
@@ -107,7 +109,11 @@ class BasePicker[TResult]:
             # the host's own focused input keeps first claim on keystrokes
             # (the focused control's key bindings take priority over the
             # Application-level ones the picker's kb is merged into).
-            content=FormattedTextControl(render, focusable=True),
+            # Valid formatted text; prompt-toolkit >= 3.0.53 types the list
+            # invariantly, so the hand-off is spelled out for the checker.
+            content=FormattedTextControl(
+                cast(AnyFormattedText, render), focusable=True
+            ),
             always_hide_cursor=True,
         )
         self._app: Application | None = None

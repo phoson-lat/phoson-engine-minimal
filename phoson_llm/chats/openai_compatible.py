@@ -4,7 +4,7 @@ import os
 from typing import TYPE_CHECKING, Any
 from collections.abc import AsyncIterator
 
-from openai import AsyncOpenAI
+from openai import Omit, Timeout, AsyncOpenAI
 
 from phoson_llm.utils import SDK_MAX_RETRIES, sdk_timeout
 from phoson_llm.pricing import price_table_calculator
@@ -14,6 +14,12 @@ from phoson_llm.chats._openai_compatible import stream_chat_completions
 
 if TYPE_CHECKING:
     from phoson_llm.chats._openai_compatible import CostCalculator
+
+#: Stand-in key for keyless endpoints (local vLLM, LM Studio, gateways).
+#: openai>=3 refuses an empty key, so the client gets this one, and every
+#: request omits the ``Authorization`` header — what openai 2 sent for an
+#: empty key. The placeholder itself never goes over the wire.
+_KEYLESS_PLACEHOLDER = "phoson-keyless"
 
 
 class OpenAICompatibleChat(BaseLLMChat):
@@ -65,11 +71,15 @@ class OpenAICompatibleChat(BaseLLMChat):
         self._prompt_caching = prompt_caching
 
         resolved_key = api_key or os.environ.get(api_key_env) or ""
+        # A caller-supplied Authorization header (models.json) still wins.
+        self._keyless = not resolved_key and not any(
+            name.lower() == "authorization" for name in (default_headers or {})
+        )
         self._client = AsyncOpenAI(
-            api_key=resolved_key,
+            api_key=resolved_key or _KEYLESS_PLACEHOLDER,
             base_url=base_url,
             default_headers=default_headers or None,
-            timeout=sdk_timeout(),
+            timeout=sdk_timeout(Timeout),
             max_retries=SDK_MAX_RETRIES,
         )
 
@@ -102,6 +112,21 @@ class OpenAICompatibleChat(BaseLLMChat):
         """
         return self._extra_kwargs
 
+    def _with_auth(self, extra: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Drop the ``Authorization`` header from a keyless request.
+
+        Applied after :meth:`_request_kwargs`, so adapter overrides cannot
+        lose it (they may add their own ``extra_headers``).
+        """
+        if not self._keyless:
+            return extra
+        merged = dict(extra or {})
+        merged["extra_headers"] = {
+            **(merged.get("extra_headers") or {}),
+            "Authorization": Omit(),
+        }
+        return merged
+
     async def stream(
         self,
         messages: list[Message],
@@ -114,7 +139,7 @@ class OpenAICompatibleChat(BaseLLMChat):
             "config": config,
             "tools": tools,
             "max_tokens_key": self._max_tokens_key,
-            "extra_kwargs": self._request_kwargs(config),
+            "extra_kwargs": self._with_auth(self._request_kwargs(config)),
             "cache": self._cache_enabled(config.model),
             "coalesce_tool_results": self._coalesce_tool_results(config.model),
         }
