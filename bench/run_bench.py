@@ -137,6 +137,8 @@ def run_task(task: dict, model: str | None, provider: str | None) -> TaskResult:
             ["uv", "run", "phoson-cli", module["INSTRUCTION"]],
             cwd=workspace,
             env=env,
+            # The task is the argument: never attach the harness's stdin.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=600,

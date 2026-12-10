@@ -30,6 +30,16 @@ from phoson_cli.config import (
 from phoson_cli.models import normalize_provider
 from phoson_cli._version import get_current_version
 from phoson_cli.terminal import stream_is_tty, cursor_output_capable
+from phoson_cli.oneshot_io import (
+    write_json,
+    clip_context,
+    error_payload,
+    attach_context,
+    stdin_is_piped,
+    success_payload,
+    read_piped_context,
+    wait_notice_printer,
+)
 
 # Heavy front ends, the setup wizard and the updater are imported lazily so
 # that ``import phoson_cli.__main__`` — and the ``--help``/``--version`` fast
@@ -93,9 +103,18 @@ One-shot mode (no REPL, no session — for scripts and CI):
   phoson-cli "fix the failing tests"      # positional task
   phoson-cli -p "summarize this repo"     # --print flag
   echo "explain the CI failure" | phoson-cli   # piped stdin
+  make 2>&1 | phoson-cli -p "why does this fail?"   # task + piped context
+  phoson-cli -p --json "list the TODOs" | jq .content
+
+  Exit codes: 0 done, 1 error (including configuration), 2 usage error,
+  124 wall-clock budget exceeded (PHOSON_RUN_BUDGET_SECONDS).
 
 Options:
   -p, --print          Print the final answer and exit (one-shot mode)
+  --json               One-shot: print one JSON object (content, cost,
+                       usage; or the error) on stdout instead of the answer
+  --no-stdin           One-shot: do not read piped stdin as context for the
+                       task (for callers whose stdin never closes)
   --auto               One-shot: run tools that would ask (programs, code,
                        deletes) instead of refusing them
   --yolo               Never ask for permission: every tool that would ask
@@ -148,6 +167,8 @@ class CliOptions:
     setup: bool = False
     classic: bool = False
     print_mode: bool = False
+    json_output: bool = False
+    no_stdin: bool = False
     model: str | None = None
     provider: str | None = None
     theme: str | None = None
@@ -255,6 +276,10 @@ def parse_args(argv: list[str]) -> CliOptions:
             options.classic = True
         elif arg in {"-p", "--print"}:
             options.print_mode = True
+        elif arg == "--json":
+            options.json_output = True
+        elif arg == "--no-stdin":
+            options.no_stdin = True
         elif arg == "--auto":
             options.auto = True
         elif arg == "--yolo":
@@ -320,8 +345,10 @@ def _resolve_task(options: CliOptions, trace_writer: TraceWriter | None = None) 
         sys.exit(1)
 
     if options.task is not None:
+        if not options.no_stdin and stdin_is_piped():
+            _attach_piped_context(options, trace_writer)
         return
-    if stream_is_tty(sys.stdin):
+    if options.no_stdin or stream_is_tty(sys.stdin):
         if options.print_mode:
             fail("-p/--print needs a task argument or piped stdin.")
         return
@@ -344,6 +371,40 @@ def _resolve_task(options: CliOptions, trace_writer: TraceWriter | None = None) 
                 "interactive terminal."
             )
     options.task = task
+
+
+def _attach_piped_context(
+    options: CliOptions, trace_writer: TraceWriter | None
+) -> None:
+    """Attach piped stdin to the one-shot task as context (``cmd | phoson -p "…"``).
+
+    The task stands on its own, so a stdin that cannot be read is reported
+    and skipped rather than failing the run.
+    """
+    assert options.task is not None
+
+    def notice(message: str) -> None:
+        if trace_writer is not None:
+            trace_writer.diagnostic(message, source="stdin")
+        else:
+            print(f"phoson-cli: {message}", file=sys.stderr)
+
+    try:
+        context = read_piped_context(
+            on_wait=None if trace_writer is not None else wait_notice_printer()
+        ).rstrip()
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        notice(f"could not read piped stdin ({exc}); running the task without it.")
+        return
+    if not context.strip():
+        return
+    context, omitted = clip_context(context)
+    if omitted:
+        notice(
+            f"piped stdin is long: {omitted} characters from the middle were "
+            "left out (the start and the end are kept)."
+        )
+    options.task = attach_context(options.task, context)
 
 
 def _require_interactive_stdin(action: str) -> None:
@@ -949,7 +1010,11 @@ def _read_stdin_task() -> str:
 
 
 async def _run_oneshot(
-    config: PhosonConfig, task: str, trace: bool = False, auto: bool = False
+    config: PhosonConfig,
+    task: str,
+    trace: bool = False,
+    auto: bool = False,
+    json_output: bool = False,
 ) -> int:
     """Run a single agent task and print the final content to stdout.
 
@@ -961,6 +1026,10 @@ async def _run_oneshot(
     JSON trace of the run's agent events (tool calls, steps, final/error)
     is written to stderr, so the answer on stdout stays byte-clean for
     callers while the run itself becomes observable (#139).
+
+    With ``json_output`` (``--json``) stdout carries exactly one JSON object
+    instead of the plain answer — the content, cost and token usage, or the
+    error — so scripts need no text parsing. The exit code is unchanged.
 
     The one-shot engine carries the **same middleware chain** as the
     interactive REPL (#174/F-02): Offload → Summarizer → Permission.
@@ -1049,8 +1118,10 @@ async def _run_oneshot(
         except _CliThemeError as exc:
             if trace_writer is not None:
                 terminal = ("error", str(exc), "usage_error", False)
-            else:
+            elif not json_output:
                 print(f"phoson-cli: {exc}", file=sys.stderr)
+            if json_output:
+                write_json(error_payload(str(exc), code="usage_error"))
             return 2
         # #227 phase 3: forward every permission decision to exporters (the
         # OTel plugin, when enabled) now that the plugins are loaded.
@@ -1097,14 +1168,19 @@ async def _run_oneshot(
                 )
                 if trace_writer is not None:
                     terminal = ("error", message, "timeout", False)
-                else:
+                elif not json_output:
                     print(f"Error: {message}", file=sys.stderr)
+                if json_output:
+                    write_json(error_payload(message, code="timeout"))
                 return 124
         else:
             result = await run_task
-        # Print an empty string (not ``None``) when there is no content.
-        sys.stdout.write((result.final_content or "").rstrip("\n") + "\n")
-        sys.stdout.flush()
+        if json_output:
+            write_json(success_payload(result, model=config.model))
+        else:
+            # Print an empty string (not ``None``) when there is no content.
+            sys.stdout.write((result.final_content or "").rstrip("\n") + "\n")
+            sys.stdout.flush()
         if trace_writer is not None:
             terminal = ("done", result.final_content or "", "", False)
         return 0
@@ -1113,16 +1189,20 @@ async def _run_oneshot(
             terminal = ("error", "Run cancelled.", "cancelled", False)
         raise
     except Exception as exc:
+        event = trace_middleware.terminal_error if trace_middleware else None
+        message = event.message if event is not None else str(exc)
+        code = (event.code or "agent_error") if event is not None else "runtime_error"
         if trace_writer is not None:
-            event = trace_middleware.terminal_error if trace_middleware else None
             terminal = (
                 "error",
-                event.message if event is not None else str(exc),
-                (event.code or "agent_error") if event is not None else "runtime_error",
+                message,
+                code,
                 event.retryable if event is not None else False,
             )
-        else:
+        elif not json_output:
             print(f"Error: {exc}", file=sys.stderr)
+        if json_output:
+            write_json(error_payload(message, code=code))
         return 1
     finally:
         if engine is not None:
@@ -1255,6 +1335,12 @@ def _run_cli() -> None:
             code="usage_error",
         )
         sys.exit(2)
+    if options.json_output and options.task is None:
+        print(
+            "Error: --json requires a one-shot task argument or piped stdin.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     if options.task is not None:
         warnings_hook.notice_printer = lambda message: (
@@ -1268,8 +1354,10 @@ def _run_cli() -> None:
     except PhosonConfigError as exc:
         if trace_writer is not None:
             trace_writer.error(str(exc), code="config_error")
-        else:
+        elif not (options.json_output and options.task is not None):
             print(f"Error: {exc}", file=sys.stderr)
+        if options.json_output and options.task is not None:
+            write_json(error_payload(str(exc), code="config_error"))
         sys.exit(1)
     _apply_overrides(config, options)
     if options.peer_name and options.task is None:
@@ -1291,9 +1379,11 @@ def _run_cli() -> None:
                 f"{exc}. Set the provider's API key in ~/.phoson/config.toml "
                 "or run: phoson-cli --setup"
             )
+            if options.json_output:
+                write_json(error_payload(message, code="configuration_error"))
             if trace_writer is not None:
                 trace_writer.error(message, code="configuration_error")
-            else:
+            elif not options.json_output:
                 print(f"Error: {exc}", file=sys.stderr)
                 print(
                     "Set the provider's API key in ~/.phoson/config.toml "
@@ -1304,7 +1394,11 @@ def _run_cli() -> None:
         sys.exit(
             asyncio.run(
                 _run_oneshot(
-                    config, options.task, trace=options.trace, auto=options.auto
+                    config,
+                    options.task,
+                    trace=options.trace,
+                    auto=options.auto,
+                    json_output=options.json_output,
                 )
             )
         )
