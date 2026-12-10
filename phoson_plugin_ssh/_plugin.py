@@ -36,6 +36,7 @@ permission match-args); the hint-based ``ask`` below is the v1 guarantee.
 import shlex
 import asyncio
 import logging
+import warnings
 from typing import Any
 
 from phoson_agent.tool import tool
@@ -45,7 +46,11 @@ from phoson_agent.plugin import Plugin
 logger = logging.getLogger(__name__)
 
 try:  # optional dependency, like the `mcp` SDK for phoson_plugin_mcp
-    import asyncssh
+    with warnings.catch_warnings():
+        # cryptography >= 51 deprecates DSA and asyncssh still references it
+        # at import: a warning users cannot act on, shown on every start.
+        warnings.filterwarnings("ignore", message=".*DSA is deprecated.*")
+        import asyncssh
 except ImportError:  # pragma: no cover - exercised via the flag
     asyncssh = None  # type: ignore[assignment]
 

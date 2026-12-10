@@ -7,6 +7,8 @@ Plus: the full-screen mute flag, multi-line sanitizing, and idempotent
 install/restore.
 """
 
+import io
+import sys
 import logging
 import warnings
 
@@ -324,3 +326,56 @@ def test_nested_install_out_of_order_restore_fully_unwinds() -> None:
     assert not wh._installed
     assert warnings.showwarning is previous_showwarning
     assert logging.getLogger().handlers == previous_handlers
+
+
+class _Cp1252Stdout(io.TextIOWrapper):
+    """A legacy Windows console: cannot encode "⚠"."""
+
+    def __init__(self) -> None:
+        super().__init__(io.BytesIO(), encoding="cp1252")
+
+    def text(self) -> str:
+        self.flush()
+        return self.buffer.getvalue().decode("cp1252")
+
+
+def test_warning_on_a_cp1252_console_never_raises(monkeypatch) -> None:
+    """A warning used to raise UnicodeEncodeError inside the code that emitted
+    it (the v0.68.0 Windows binary failed to import the SSH plugin)."""
+    out = _Cp1252Stdout()
+    monkeypatch.setattr(sys, "stdout", out)
+    _install_and_warn("disk almost full")
+    assert out.text() == "  ! UserWarning: disk almost full\n"
+
+
+def test_unencodable_message_degrades_to_ascii(monkeypatch) -> None:
+    out = _Cp1252Stdout()
+    monkeypatch.setattr(sys, "stdout", out)
+    _install_and_warn("model → ☃ unavailable")
+    assert out.text() == "  ! UserWarning: model ? ? unavailable\n"
+
+
+def test_printer_that_cannot_encode_is_retried_in_ascii() -> None:
+    seen: list[str] = []
+
+    def stderr_like(message: str) -> None:
+        message.encode("cp1252")  # raises on anything outside the code page
+        seen.append(message)
+
+    wh.notice_printer = stderr_like
+    _install_and_warn("⚠ ☃")
+    assert seen == ["UserWarning: ? ?"]
+
+
+def test_ssh_plugin_import_shows_no_dsa_deprecation() -> None:
+    """A fresh interpreter: reloading the module here would swap its classes."""
+    import subprocess
+
+    pytest.importorskip("asyncssh")
+    proc = subprocess.run(
+        [sys.executable, "-W", "always", "-c", "import phoson_plugin_ssh"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "DSA" not in proc.stderr + proc.stdout
