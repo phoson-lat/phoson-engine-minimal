@@ -285,6 +285,18 @@ def _tools_payload(tools: list[ToolDefinition] | None) -> list[dict[str, Any]] |
     ]
 
 
+def _cache_key(session_id: str | None) -> str | None:
+    """The conversation's prompt-cache key (``None`` without a session).
+
+    One value feeds both the body's ``prompt_cache_key`` and the
+    ``session-id`` header so the two never disagree. Capped at 64 characters,
+    the longest key the Responses API accepts.
+    """
+    if not session_id:
+        return None
+    return str(session_id)[:64]
+
+
 def build_responses_body(
     *,
     messages: list[Message],
@@ -315,10 +327,11 @@ def build_responses_body(
     if payload_tools:
         body["tools"] = payload_tools
 
-    if config.session_id:
+    cache_key = _cache_key(config.session_id)
+    if cache_key:
         # Groups the turns of one conversation for the prompt cache, the same
         # role codex's per-thread prompt_cache_key plays.
-        body["prompt_cache_key"] = str(config.session_id)[:64]
+        body["prompt_cache_key"] = cache_key
 
     # Scrub lone surrogates so serialisation cannot blow up on stray bytes
     # from tool output (see phoson_llm.utils.scrub_surrogates, #270).
@@ -330,8 +343,16 @@ def build_headers(
     *,
     originator: str = DEFAULT_ORIGINATOR,
     fedramp: bool = False,
+    session_id: str | None = None,
 ) -> dict[str, str]:
-    """Auth headers for the Codex backend (bearer + account id)."""
+    """Headers for the Codex backend: auth (bearer + account id) and session.
+
+    ``session_id`` adds codex's ``session-id`` / ``thread-id`` pair. The
+    ChatGPT backend derives cache affinity from ``session-id`` (codex-rs,
+    ``ModelClient::responses_session_id``): without it, consecutive turns of
+    one conversation can land on replicas that do not hold its prompt cache,
+    whatever ``prompt_cache_key`` says.
+    """
     headers = {
         "Authorization": f"Bearer {tokens.access_token}",
         "originator": originator,
@@ -342,6 +363,10 @@ def build_headers(
         headers["ChatGPT-Account-ID"] = tokens.account_id
     if fedramp:
         headers["X-OpenAI-Fedramp"] = "true"
+    cache_key = _cache_key(session_id)
+    if cache_key:
+        headers["session-id"] = cache_key
+        headers["thread-id"] = cache_key
     return headers
 
 
@@ -713,9 +738,14 @@ class ChatGPTChat(BaseLLMChat):
         save_tokens(refreshed, self._auth_file)
         return refreshed.access_token != stored.access_token
 
-    def _headers(self, tokens: ChatGPTTokens) -> dict[str, str]:
+    def _headers(
+        self, tokens: ChatGPTTokens, *, session_id: str | None = None
+    ) -> dict[str, str]:
         headers = build_headers(
-            tokens, originator=self._originator, fedramp=self._fedramp
+            tokens,
+            originator=self._originator,
+            fedramp=self._fedramp,
+            session_id=session_id,
         )
         if self._account_id:
             headers["ChatGPT-Account-ID"] = self._account_id
@@ -764,7 +794,7 @@ class ChatGPTChat(BaseLLMChat):
                         "POST",
                         self.responses_url,
                         json=body,
-                        headers=self._headers(tokens),
+                        headers=self._headers(tokens, session_id=config.session_id),
                     ) as response:
                         if response.status_code != 200:
                             detail = await _read_error_body(response)

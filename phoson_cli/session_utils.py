@@ -203,11 +203,15 @@ def _git_env_block(cwd: Path, force: bool = False) -> str:
     """The ``# Environment`` section: git branch + a capped status snapshot.
 
     Returns "" when ``cwd`` is not a git work tree (git fails there), so
-    non-repo sessions get no such section. The branch is stable for the
-    session (cache-friendly); the status line reflects the working tree
-    and changes only when the repo changes — unlike a clock, it never
-    churns between idle turns (F-25 / #180). Both are read-only and capped
-    so a dirty repo cannot bloat the prompt.
+    non-repo sessions get no such section. Both lines are read-only and
+    capped so a dirty repo cannot bloat the prompt.
+
+    The status changes whenever the agent touches a new file, and the system
+    prompt is the first item of every request: a changed status misses the
+    provider's prompt cache for the *whole* conversation. Interactive callers
+    therefore resolve the block once per session and reuse it
+    (``SessionController._session_env_block``); the block says it is a snapshot
+    so the model checks ``git status`` for the live state.
 
     Cached for :data:`_GIT_ENV_TTL_SECONDS` per cwd: ``build_system_prompt``
     runs on every turn *and* on every ``estimate_active_path`` refresh, and
@@ -237,7 +241,12 @@ def _git_env_block(cwd: Path, force: bool = False) -> str:
             status = "\n".join(f"  {line}" for line in shown)
             if len(status_lines) > _GIT_STATUS_MAX_LINES:
                 status += f"\n  … (+{len(status_lines) - _GIT_STATUS_MAX_LINES} more)"
-        block = f"\n\n# Environment\n- git branch: {branch}\n- git status:\n{status}"
+        block = (
+            "\n\n# Environment\n"
+            "Snapshot taken when the session started; it is not updated. "
+            "Run `git status` for the current state.\n"
+            f"- git branch: {branch}\n- git status:\n{status}"
+        )
 
     _git_env_cache[key] = (now, block)
     return block

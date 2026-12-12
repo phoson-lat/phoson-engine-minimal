@@ -312,6 +312,48 @@ def test_build_headers_sends_bearer_and_account_id() -> None:
     assert headers["ChatGPT-Account-ID"] == "acct-9"
 
 
+def test_build_headers_omits_session_headers_without_a_session() -> None:
+    headers = build_headers(ChatGPTTokens(access_token="abc", refresh_token="r"))
+
+    assert "session-id" not in headers
+    assert "thread-id" not in headers
+
+
+def test_build_responses_body_sets_prompt_cache_key_from_session() -> None:
+    config = ModelConfig(model="gpt-5-codex", session_id="s" * 80)
+
+    body = build_responses_body(messages=_messages(), config=config)
+
+    assert body["prompt_cache_key"] == "s" * 64
+
+
+def test_build_responses_body_omits_prompt_cache_key_without_session() -> None:
+    body = build_responses_body(messages=_messages(), config=_config())
+
+    assert "prompt_cache_key" not in body
+
+
+@pytest.mark.asyncio
+async def test_stream_sends_session_headers_matching_cache_key() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=_completed_stream())
+
+    chat = ChatGPTChat(api_key="token", transport=httpx.MockTransport(handler))
+    config = ModelConfig(model="gpt-5-codex", session_id="sess-42")
+
+    _ = [event async for event in chat.stream(_messages(), config)]
+
+    (request,) = seen
+    body = json.loads(request.content)
+    # The backend routes on the header and caches on the body key: both must
+    # name the same conversation or the warm cache is missed.
+    assert request.headers["session-id"] == body["prompt_cache_key"] == "sess-42"
+    assert request.headers["thread-id"] == "sess-42"
+
+
 def test_base_url_override_is_honoured() -> None:
     chat = ChatGPTChat(base_url="https://gateway.example/codex/")
 

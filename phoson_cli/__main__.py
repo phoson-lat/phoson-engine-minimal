@@ -9,6 +9,7 @@ the "minimal" philosophy.
 
 import os
 import sys
+import uuid
 import shlex
 import shutil
 import asyncio
@@ -1158,6 +1159,10 @@ async def _run_oneshot(
                         engine_prompt_tools(engine),
                         project=Path.cwd(),
                     ),
+                    # One-shot keeps no session, but its tool loop still
+                    # resends a growing history: a per-run id gives providers
+                    # a stable prompt-cache / routing key for that loop.
+                    session_id=f"oneshot-{uuid.uuid4().hex}",
                 ),
             )
         )
