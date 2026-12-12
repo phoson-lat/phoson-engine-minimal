@@ -878,7 +878,10 @@ class SessionController:
         snapshot = getattr(self, "_env_block_snapshot", None)
         if snapshot is not None and snapshot[:2] == key:
             return snapshot[2]
-        block = await asyncio.to_thread(_git_env_block, Path(key[1]))
+        # force: a new snapshot is a fresh read, never the per-directory TTL
+        # cache, which may predate this session. Runs once per session (plus
+        # once per turn outside a repo, where turns are seconds apart anyway).
+        block = await asyncio.to_thread(_git_env_block, Path(key[1]), True)
         # Freeze only a real snapshot. "" is either "not a repo" (stable, so
         # re-reading keeps the prompt identical) or a failed git read, which
         # must not become the session's permanent baseline: retry next turn.

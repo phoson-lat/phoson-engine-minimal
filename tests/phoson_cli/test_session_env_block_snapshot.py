@@ -106,3 +106,18 @@ async def test_moving_to_a_non_repo_drops_the_old_snapshot(monkeypatch) -> None:
     assert SessionController._cached_env_block(stub, stub._session) is None
     assert await SessionController._session_env_block(stub) == ""
     assert stub._env_block_snapshot is None
+
+
+async def test_new_snapshot_bypasses_the_directory_cache(monkeypatch) -> None:
+    """A session's snapshot is a fresh git read, not a TTL-cached one."""
+    forced: list[bool] = []
+
+    def fake(cwd, force=False):  # noqa: ARG001
+        forced.append(force)
+        return "\n\n# Environment\n- fresh"
+
+    monkeypatch.setattr(controller_mod, "_git_env_block", fake)
+
+    await SessionController._session_env_block(_stub())
+
+    assert forced == [True]
