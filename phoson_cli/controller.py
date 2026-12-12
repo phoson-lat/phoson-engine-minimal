@@ -882,14 +882,20 @@ class SessionController:
         # Freeze only a real snapshot. "" is either "not a repo" (stable, so
         # re-reading keeps the prompt identical) or a failed git read, which
         # must not become the session's permanent baseline: retry next turn.
-        if block:
-            self._env_block_snapshot = (*key, block)
+        # An empty read also drops a snapshot left by an earlier key, so the
+        # estimator never falls back to another directory's block.
+        self._env_block_snapshot = (*key, block) if block else None
         return block
 
     def _cached_env_block(self, session: SessionState) -> str | None:
-        """The frozen block for ``session``, or ``None`` before its first turn."""
+        """The frozen block for ``session`` + its cwd, else ``None``.
+
+        ``None`` (before the first turn, or after the session moved to another
+        directory) makes the caller read the block live.
+        """
         snapshot = getattr(self, "_env_block_snapshot", None)
-        if snapshot is not None and snapshot[0] == session.tree.session_id:
+        key = (session.tree.session_id, str(session.tree.cwd or Path.cwd()))
+        if snapshot is not None and snapshot[:2] == key:
             return snapshot[2]
         return None
 
