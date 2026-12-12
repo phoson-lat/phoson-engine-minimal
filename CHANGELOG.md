@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.68.3 (2026-12-12)
+
+The ChatGPT provider now reuses its prompt cache across turns, and sub-agents and `phoson run` get a cache key of their own.
+
+### Fix
+
+- **llm**: ChatGPT requests send the `session-id` and `thread-id` headers. The ChatGPT backend picks the server that holds a conversation's prompt cache from `session-id`, so `prompt_cache_key` alone often missed it. Session ids that are not valid header values are replaced by their SHA-256 digest. ([#337](https://github.com/phoson-lat/phoson-engine-minimal/pull/337))
+- **cli**: the git branch and status in the system prompt are read once per session instead of every turn. The status changed whenever the agent touched a new file, which missed the prompt cache for the whole conversation, with every provider. The block now says it is a snapshot; the model runs `git status` for the current state. A failed git read is retried on the next turn. ([#337](https://github.com/phoson-lat/phoson-engine-minimal/pull/337))
+- **cli**: sub-agents (`agent`, `agents`) and one-shot runs (`phoson run`) send a session id, so their tool loops get a prompt-cache key. Each sub-agent run gets its own. ([#337](https://github.com/phoson-lat/phoson-engine-minimal/pull/337))
+
 ## v0.68.2 (2026-12-10)
 
 The CLI starts about six times faster with MCP servers configured: ~1.5 s → ~0.25 s to the first prompt.
