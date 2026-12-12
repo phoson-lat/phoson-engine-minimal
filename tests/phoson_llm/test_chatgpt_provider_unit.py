@@ -377,6 +377,31 @@ async def test_stream_hashes_session_ids_that_are_not_header_safe(session_id) ->
     assert again["prompt_cache_key"] == key
 
 
+@pytest.mark.parametrize(
+    "session_id",
+    [" sess", "sess ", "s" * 63 + " suffix", "\ud800", "café", "line\nbreak"],
+)
+def test_cache_key_is_always_a_valid_header_value(session_id) -> None:
+    import h11
+
+    from phoson_llm.chats.chatgpt import _cache_key
+
+    key = _cache_key(session_id)
+
+    assert key is not None
+    # h11 is the layer that rejects whitespace at the edges; build a real
+    # request with it rather than trusting MockTransport, which skips it.
+    h11.Request(method="POST", target="/", headers=[("host", "x"), ("session-id", key)])
+    assert _cache_key(session_id) == key
+
+
+def test_cache_key_keeps_safe_ids_verbatim() -> None:
+    from phoson_llm.chats.chatgpt import _cache_key
+
+    assert _cache_key("a1b2c3d4") == "a1b2c3d4"
+    assert _cache_key("x" * 80) == "x" * 64
+
+
 def test_base_url_override_is_honoured() -> None:
     chat = ChatGPTChat(base_url="https://gateway.example/codex/")
 

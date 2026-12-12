@@ -293,17 +293,26 @@ def _cache_key(session_id: str | None) -> str | None:
     ``session-id`` header so the two never disagree. Capped at 64 characters,
     the longest key the Responses API accepts.
 
-    Header values must be printable ASCII (httpx raises ``UnicodeEncodeError``
-    otherwise, before the request is sent). Phoson's own ids already are; any
-    other id is replaced by a stable SHA-256 digest, so the key stays
-    deterministic per conversation and the request stays sendable.
+    Header values must be printable ASCII with no leading or trailing
+    whitespace: httpx raises ``UnicodeEncodeError`` and h11
+    ``LocalProtocolError`` otherwise, before the request is sent. Phoson's
+    own ids already qualify. Any other id (checked *after* the 64-character
+    cut, which can expose a trailing space) is replaced by a stable SHA-256
+    digest, so the key stays deterministic per conversation and the request
+    stays sendable. ``surrogatepass`` lets lone surrogates hash instead of
+    raising.
     """
     if not session_id:
         return None
     key = str(session_id)
-    if not (key.isascii() and key.isprintable()):
-        return hashlib.sha256(key.encode("utf-8")).hexdigest()
-    return key[:64]
+    candidate = key[:64]
+    if (
+        candidate.isascii()
+        and candidate.isprintable()
+        and candidate == candidate.strip()
+    ):
+        return candidate
+    return hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def build_responses_body(
