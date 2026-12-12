@@ -354,6 +354,29 @@ async def test_stream_sends_session_headers_matching_cache_key() -> None:
     assert request.headers["thread-id"] == "sess-42"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["café", "line\nbreak"])
+async def test_stream_hashes_session_ids_that_are_not_header_safe(session_id) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=_completed_stream())
+
+    chat = ChatGPTChat(api_key="token", transport=httpx.MockTransport(handler))
+    config = ModelConfig(model="gpt-5-codex", session_id=session_id)
+
+    _ = [event async for event in chat.stream(_messages(), config)]
+
+    (request,) = seen
+    key = json.loads(request.content)["prompt_cache_key"]
+    assert request.headers["session-id"] == key
+    assert key.isascii() and len(key) == 64
+    # Deterministic: the same conversation keeps the same key.
+    again = build_responses_body(messages=_messages(), config=config)
+    assert again["prompt_cache_key"] == key
+
+
 def test_base_url_override_is_honoured() -> None:
     chat = ChatGPTChat(base_url="https://gateway.example/codex/")
 

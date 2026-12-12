@@ -31,6 +31,7 @@ provider stays as cheap to import as the rest of the package.
 """
 
 import json
+import hashlib
 import logging
 from typing import Any
 from pathlib import Path
@@ -291,10 +292,18 @@ def _cache_key(session_id: str | None) -> str | None:
     One value feeds both the body's ``prompt_cache_key`` and the
     ``session-id`` header so the two never disagree. Capped at 64 characters,
     the longest key the Responses API accepts.
+
+    Header values must be printable ASCII (httpx raises ``UnicodeEncodeError``
+    otherwise, before the request is sent). Phoson's own ids already are; any
+    other id is replaced by a stable SHA-256 digest, so the key stays
+    deterministic per conversation and the request stays sendable.
     """
     if not session_id:
         return None
-    return str(session_id)[:64]
+    key = str(session_id)
+    if not (key.isascii() and key.isprintable()):
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return key[:64]
 
 
 def build_responses_body(
