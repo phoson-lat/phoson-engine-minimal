@@ -10,6 +10,7 @@ plain strings so the parent agent can consume them as tool results.
 import os
 import copy
 import time
+import uuid
 import asyncio
 import logging
 from typing import Any, Annotated
@@ -86,6 +87,20 @@ def _clone_chat(chat: BaseLLMChat) -> BaseLLMChat:
     ``__init__`` or any dataclass post-init logic.
     """
     return copy.copy(chat)
+
+
+def _subagent_session_id() -> str:
+    """A fresh conversation id for one sub-agent run.
+
+    Feeds ``ModelConfig.session_id``, which providers turn into their
+    prompt-cache / sticky-routing key (ChatGPT ``prompt_cache_key`` +
+    ``session-id``, OpenRouter session routing). A sub-agent's tool loop
+    resends a growing history, so a stable key keeps that loop on a warm
+    cache. It is unique per run, not the parent's id: parallel sub-agents
+    sharing one key would pile onto the same cache shard with unrelated
+    prefixes.
+    """
+    return f"subagent-{uuid.uuid4().hex}"
 
 
 def _subagent_context(
@@ -506,6 +521,8 @@ async def _run_one_subagent(
     panel shows tokens/cost in real time, not only at the end.
     """
 
+    session_id = _subagent_session_id()
+
     def _on_event(event: Any) -> None:
         if progress is not None and isinstance(event, AgentStepDoneEvent):
             progress.update_from_step(index, event.step)
@@ -541,7 +558,7 @@ async def _run_one_subagent(
         return await _stream_final(
             sub_engine,
             messages,
-            ModelConfig(model=model_name, system=system_prompt),
+            ModelConfig(model=model_name, system=system_prompt, session_id=session_id),
             on_event=_on_event,
         )
 
@@ -933,6 +950,8 @@ async def agents(
                 if isinstance(event, AgentStepDoneEvent):
                     tracker.update_from_step(live_index, event.step)
 
+            session_id = _subagent_session_id()
+
             async def _attempt(model_name: str) -> dict[str, Any]:
                 sub_engine = AgentEngine(
                     chat=_clone_chat(chat),
@@ -948,7 +967,7 @@ async def agents(
                     max_iterations=max_iterations,
                 )
                 messages = [Message(role="user", content=task)]
-                config = ModelConfig(model=model_name)
+                config = ModelConfig(model=model_name, session_id=session_id)
                 if effective_timeout > 0:
                     result = await asyncio.wait_for(
                         _stream_final(sub_engine, messages, config, on_event=_on_event),

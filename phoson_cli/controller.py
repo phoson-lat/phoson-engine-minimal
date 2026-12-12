@@ -258,6 +258,10 @@ class SessionController:
         self.confirmation = confirmation
         self.storage = JsonlStorage(base_path=config.sessions_dir)
         self._session = SessionState.new()
+        # ``(session_id, cwd, block)``: the git ``# Environment`` block,
+        # frozen for the session so the system prompt stays a stable
+        # prompt-cache prefix (see ``_session_env_block``).
+        self._env_block_snapshot: tuple[str, str, str] | None = None
         # Lazy session (#55 follow-up): a fresh controller holds an in-memory
         # session id (monitors/sinks need it), but the session is not treated
         # as *created* until the first message starts a run. Until then the
@@ -857,6 +861,47 @@ class SessionController:
         """Working directory of the active session (scopes the monitors)."""
         return str(self._session.tree.cwd or Path.cwd())
 
+    async def _session_env_block(self) -> str:
+        """The git ``# Environment`` block, resolved once per session + cwd.
+
+        ``git status`` changes as soon as the agent touches a new file, and
+        the system prompt leads every request: re-reading it each turn would
+        miss the provider's prompt cache for the entire conversation. The
+        snapshot is retaken only when the session or its cwd changes (new,
+        loaded or moved session); an empty block (no repo, or git failed) is
+        not frozen. git runs off the event loop so a slow or
+        hung repo cannot stall the token stream (Windows: a cold git spawn
+        is hundreds of ms).
+        """
+        key = (self._session.tree.session_id, self._session_cwd())
+        # getattr: controllers built via ``__new__`` (tests) skip __init__.
+        snapshot = getattr(self, "_env_block_snapshot", None)
+        if snapshot is not None and snapshot[:2] == key:
+            return snapshot[2]
+        # force: a new snapshot is a fresh read, never the per-directory TTL
+        # cache, which may predate this session. Runs once per session (plus
+        # once per turn outside a repo, where turns are seconds apart anyway).
+        block = await asyncio.to_thread(_git_env_block, Path(key[1]), True)
+        # Freeze only a real snapshot. "" is either "not a repo" (stable, so
+        # re-reading keeps the prompt identical) or a failed git read, which
+        # must not become the session's permanent baseline: retry next turn.
+        # An empty read also drops a snapshot left by an earlier key, so the
+        # estimator never falls back to another directory's block.
+        self._env_block_snapshot = (*key, block) if block else None
+        return block
+
+    def _cached_env_block(self, session: SessionState) -> str | None:
+        """The frozen block for ``session`` + its cwd, else ``None``.
+
+        ``None`` (before the first turn, or after the session moved to another
+        directory) makes the caller read the block live.
+        """
+        snapshot = getattr(self, "_env_block_snapshot", None)
+        key = (session.tree.session_id, str(session.tree.cwd or Path.cwd()))
+        if snapshot is not None and snapshot[:2] == key:
+            return snapshot[2]
+        return None
+
     def _resume_wake_providers(self) -> None:
         """Schedule ``ensure_started()`` on every wake provider, once.
 
@@ -1295,6 +1340,9 @@ class SessionController:
             path,
             system=build_system_prompt(
                 engine_prompt_tools(self.engine),
+                # Same frozen block the next request will carry, once the
+                # session has made one; before that, a live read is fine.
+                env_block=self._cached_env_block(target),
             ),
             tools=self.summarizer.tool_definitions,
         )
@@ -1515,12 +1563,7 @@ class SessionController:
                 model=self.current_model,
                 system=build_system_prompt(
                     engine_prompt_tools(self.engine),
-                    # The git `# Environment` block shells out to git: resolve
-                    # it OFF the event loop so a slow/hung repo cannot stall
-                    # the token stream (Windows: cold git spawn is 100s of ms).
-                    env_block=await asyncio.to_thread(
-                        _git_env_block, Path(self._session_cwd())
-                    ),
+                    env_block=await self._session_env_block(),
                     project=Path(self._session_cwd()),
                 ),
                 reasoning_effort=reasoning_effort,
