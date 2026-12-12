@@ -868,7 +868,8 @@ class SessionController:
         the system prompt leads every request: re-reading it each turn would
         miss the provider's prompt cache for the entire conversation. The
         snapshot is retaken only when the session or its cwd changes (new,
-        loaded or moved session). git runs off the event loop so a slow or
+        loaded or moved session); an empty block (no repo, or git failed) is
+        not frozen. git runs off the event loop so a slow or
         hung repo cannot stall the token stream (Windows: a cold git spawn
         is hundreds of ms).
         """
@@ -878,7 +879,11 @@ class SessionController:
         if snapshot is not None and snapshot[:2] == key:
             return snapshot[2]
         block = await asyncio.to_thread(_git_env_block, Path(key[1]))
-        self._env_block_snapshot = (*key, block)
+        # Freeze only a real snapshot. "" is either "not a repo" (stable, so
+        # re-reading keeps the prompt identical) or a failed git read, which
+        # must not become the session's permanent baseline: retry next turn.
+        if block:
+            self._env_block_snapshot = (*key, block)
         return block
 
     def _cached_env_block(self, session: SessionState) -> str | None:

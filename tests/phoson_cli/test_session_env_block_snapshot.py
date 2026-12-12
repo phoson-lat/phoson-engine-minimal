@@ -78,3 +78,16 @@ async def test_cached_block_matches_only_its_session(git_reads) -> None:
     assert SessionController._cached_env_block(stub, stub._session) == block
     other = SimpleNamespace(tree=SimpleNamespace(session_id="s2"))
     assert SessionController._cached_env_block(stub, other) is None
+
+
+async def test_failed_or_absent_block_is_not_frozen(monkeypatch) -> None:
+    """A failed git read ("") is retried next turn instead of sticking."""
+    results = iter(["", "\n\n# Environment\n- recovered"])
+    monkeypatch.setattr(
+        controller_mod, "_git_env_block", lambda cwd, force=False: next(results)
+    )
+    stub = _stub()
+
+    assert await SessionController._session_env_block(stub) == ""
+    assert stub._env_block_snapshot is None
+    assert "recovered" in await SessionController._session_env_block(stub)

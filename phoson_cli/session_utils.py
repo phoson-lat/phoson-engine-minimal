@@ -228,11 +228,13 @@ def _git_env_block(cwd: Path, force: bool = False) -> str:
             return cached[1]
 
     branch_out = _git_output(["branch", "--show-current"], cwd)
-    if branch_out is None:
+    # A failed status read is "unknown", not "(clean)": drop the block like a
+    # failed branch read so callers can tell it apart and retry later.
+    status_out = None if branch_out is None else _git_output(["status", "--short"], cwd)
+    if branch_out is None or status_out is None:
         block = ""
     else:
         branch = branch_out.strip() or "(detached HEAD or no branch)"
-        status_out = _git_output(["status", "--short"], cwd) or ""
         status_lines = status_out.splitlines()
         if not status_lines:
             status = "(clean)"

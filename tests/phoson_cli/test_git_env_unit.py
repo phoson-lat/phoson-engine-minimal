@@ -156,6 +156,18 @@ def test_git_env_block_caches_a_broken_git_as_absent(monkeypatch, tmp_path) -> N
 # ── 3. the block can be resolved off the event loop ──────────────────────────
 
 
+def test_git_env_block_drops_a_failed_status_read(monkeypatch, tmp_path) -> None:
+    """A failed ``git status`` is unknown, never rendered as ``(clean)``."""
+    import phoson_cli.session_utils as su
+
+    monkeypatch.setattr(su, "_git_env_cache", {})
+    monkeypatch.setattr(
+        su, "_git_output", lambda args, cwd: "main\n" if "branch" in args else None
+    )
+
+    assert su._git_env_block(tmp_path) == ""
+
+
 def test_build_system_prompt_accepts_a_pre_resolved_env_block(monkeypatch) -> None:
     """Async front ends resolve git with ``asyncio.to_thread`` and pass the
     block in: the builder must not shell out at all."""
