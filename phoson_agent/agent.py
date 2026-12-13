@@ -138,14 +138,16 @@ class AgentEngine:
             output are left to :class:`phoson_llm.retry.RetryingChat`.
         stream_retry_delay: Base delay in seconds before such a retry
             (multiplied by the retry number).
-        max_empty_final_retries: How many times a run may be nudged to go on
-            when a turn ends with no tool call and nothing usable: cut at the
-            output-token limit, or with empty text. Reasoning models do this
-            when a long thought eats the whole output budget; taking that
-            turn as the final answer ends the task mid-work. The turn stays
-            in the history, a short user message asks the model to continue,
-            and the nudge counts as an iteration (never the last one, so a
-            cut answer is still returned). ``0`` disables it.
+        max_empty_final_retries: How many times in a row a run may be nudged
+            to go on when a turn ends with no tool call and nothing usable:
+            cut at the output-token limit, or with empty text. Reasoning
+            models do this when a long thought eats the whole output budget;
+            taking that turn as the final answer ends the task mid-work. The
+            turn stays in the history, a short user message asks the model to
+            continue, and the nudge counts as an iteration (never the last
+            one, so a cut answer is still returned). The count resets once
+            the model calls a tool again, so isolated stalls in a long task
+            each get their nudges. ``0`` disables it.
         code_mode: Enables code mode (see :mod:`phoson_agent.code_mode`):
             adds a ``run_code`` tool whose Python scripts call the other
             tools as functions, through the same permission gate, and only
@@ -542,6 +544,7 @@ class AgentEngine:
         # previous iteration produced an error (see the loop below).
         iteration_index = 0
         last_tool_error = False
+        # Consecutive nudges; reset by any turn that runs a tool.
         empty_final_retries = 0
 
         # Cache-aware tool masking (#148): when the catalog is over the
@@ -616,8 +619,12 @@ class AgentEngine:
                 # Track tool failures for the sandwich's verification phase:
                 # the iteration *after* a failed tool call is a verification
                 # step (the model needs to reason about the failure).
-                if isinstance(event, AgentToolDoneEvent) and event.error is not None:
-                    tool_error_this_iteration = True
+                if isinstance(event, AgentToolDoneEvent):
+                    # The model is working again: its next stall gets the
+                    # full nudge budget.
+                    empty_final_retries = 0
+                    if event.error is not None:
+                        tool_error_this_iteration = True
 
                 if isinstance(event, IterationCost):
                     total_cost_usd += event.cost_usd

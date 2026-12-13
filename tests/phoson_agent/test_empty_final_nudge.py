@@ -4,27 +4,56 @@ Reasoning models sometimes spend the whole output budget thinking: the turn
 is cut at ``max_tokens`` with no text and no tool call, or ends with empty
 text. Taking it as the final answer ended benchmark tasks mid-work, so the
 engine keeps that turn in the history, asks the model to continue, and only
-gives up after ``max_empty_final_retries`` nudges or on the last iteration.
+gives up after ``max_empty_final_retries`` nudges in a row (the count resets
+when the model calls a tool again) or on the last iteration.
 """
 
 import pytest
 
 from phoson_agent.agent import EMPTY_NUDGE, TRUNCATED_NUDGE, AgentEngine
-from phoson_llm.schemas import Message, ModelConfig, LLMDoneEvent, LLMStartEvent
+from phoson_llm.schemas import (
+    Message,
+    ModelConfig,
+    LLMDoneEvent,
+    LLMStartEvent,
+    ToolCallEvent,
+)
+from phoson_agent.models import AgentTool
 from phoson_llm.chats.base import BaseLLMChat
+
+#: Script entry for a turn that calls the ``noop`` tool.
+_TOOL = "tool"
 
 
 class _ScriptedChat(BaseLLMChat):
-    """Replays one ``LLMDoneEvent`` per call; repeats the last one after."""
+    """Replays one turn per call (a done event or ``_TOOL``); repeats the last."""
 
-    def __init__(self, turns: list[LLMDoneEvent]) -> None:
+    def __init__(self, turns: list) -> None:
         self.turns = turns
         self.calls: list[list[Message]] = []
 
     async def stream(self, messages, config, tools=None):
         self.calls.append(list(messages))
         yield LLMStartEvent(model=config.model, message_count=len(messages))
-        yield self.turns[min(len(self.calls), len(self.turns)) - 1]
+        turn = self.turns[min(len(self.calls), len(self.turns)) - 1]
+        if turn == _TOOL:
+            yield ToolCallEvent(
+                index=0,
+                tool_call_id=f"call_{len(self.calls)}",
+                tool_name="noop",
+                args={},
+            )
+            yield LLMDoneEvent(content="", has_tool_calls=True)
+        else:
+            yield turn
+
+
+_NOOP = AgentTool(
+    name="noop",
+    description="Does nothing.",
+    parameters={"type": "object", "properties": {}},
+    handler=lambda args, context=None: "ok",
+)
 
 
 _CUT = LLMDoneEvent(content="", has_tool_calls=False, stop_reason="max_tokens")
@@ -33,7 +62,7 @@ _DONE = LLMDoneEvent(content="done", has_tool_calls=False, stop_reason="end_turn
 
 
 async def _run(chat: _ScriptedChat, **engine_kwargs):
-    engine = AgentEngine(chat=chat, tools=[], **engine_kwargs)
+    engine = AgentEngine(chat=chat, tools=[_NOOP], **engine_kwargs)
     return await engine.run(
         messages=[Message(role="user", content="task")],
         config=ModelConfig(model="fake", max_tokens=8),
@@ -97,3 +126,24 @@ async def test_a_real_answer_is_not_nudged() -> None:
 
     assert len(chat.calls) == 1
     assert result.final_content == "done"
+
+
+@pytest.mark.asyncio
+async def test_count_resets_after_the_model_works_again() -> None:
+    # Two stalls, a tool call, two more stalls, then the answer: with a cap
+    # of 2 *consecutive* nudges every stall is nudged and the answer lands.
+    chat = _ScriptedChat([_EMPTY, _EMPTY, _TOOL, _CUT, _EMPTY, _DONE])
+    result = await _run(chat, max_iterations=20, max_empty_final_retries=2)
+
+    assert len(chat.calls) == 6
+    assert result.final_content == "done"
+
+
+@pytest.mark.asyncio
+async def test_consecutive_stalls_still_hit_the_cap() -> None:
+    chat = _ScriptedChat([_TOOL, _EMPTY, _EMPTY, _EMPTY, _DONE])
+    result = await _run(chat, max_iterations=20, max_empty_final_retries=2)
+
+    # Tool turn, then 2 nudged stalls; the third stall is the answer.
+    assert len(chat.calls) == 4
+    assert result.final_content.strip() == ""
