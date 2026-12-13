@@ -138,6 +138,14 @@ class AgentEngine:
             output are left to :class:`phoson_llm.retry.RetryingChat`.
         stream_retry_delay: Base delay in seconds before such a retry
             (multiplied by the retry number).
+        max_empty_final_retries: How many times a run may be nudged to go on
+            when a turn ends with no tool call and nothing usable: cut at the
+            output-token limit, or with empty text. Reasoning models do this
+            when a long thought eats the whole output budget; taking that
+            turn as the final answer ends the task mid-work. The turn stays
+            in the history, a short user message asks the model to continue,
+            and the nudge counts as an iteration (never the last one, so a
+            cut answer is still returned). ``0`` disables it.
         code_mode: Enables code mode (see :mod:`phoson_agent.code_mode`):
             adds a ``run_code`` tool whose Python scripts call the other
             tools as functions, through the same permission gate, and only
@@ -159,6 +167,7 @@ class AgentEngine:
     effort_scheduler: EffortScheduler | None = field(default=None, repr=False)
     max_stream_retries: int = 1
     stream_retry_delay: float = 1.0
+    max_empty_final_retries: int = 2
     code_mode: CodeModeConfig | None = field(default=None, repr=False)
 
     # Internal state
@@ -533,6 +542,7 @@ class AgentEngine:
         # previous iteration produced an error (see the loop below).
         iteration_index = 0
         last_tool_error = False
+        empty_final_retries = 0
 
         # Cache-aware tool masking (#148): when the catalog is over the
         # budget the bound ``definitions()`` goes through the chain —
@@ -615,6 +625,23 @@ class AgentEngine:
                     continue
 
                 if isinstance(event, IterationFinal):
+                    nudge = _continue_nudge(event)
+                    # Never on the last iteration: a cut answer beats a
+                    # max_iterations error with no answer at all.
+                    if (
+                        nudge is not None
+                        and empty_final_retries < self.max_empty_final_retries
+                        and iteration_index + 1 < self.max_iterations
+                    ):
+                        empty_final_retries += 1
+                        logger.info(
+                            "Turn ended %s; asking the model to continue (%d/%d)",
+                            "at max_tokens" if event.truncated else "empty",
+                            empty_final_retries,
+                            self.max_empty_final_retries,
+                        )
+                        history.append(Message(role="user", content=nudge))
+                        continue
                     iteration_done = True
                     result = AgentRunResult(
                         final_content=event.final_content,
@@ -652,3 +679,27 @@ class AgentEngine:
                 retryable=False,
             )
         )
+
+
+#: User message sent when a turn was cut at the output-token limit.
+TRUNCATED_NUDGE = (
+    "Your last response hit the output token limit before you finished, so "
+    "it was cut off. Continue the task: keep your reasoning short and call "
+    "the tools you need, or give your final answer if the work is done."
+)
+
+#: User message sent when a turn came back with no text and no tool call.
+EMPTY_NUDGE = (
+    "Your last response was empty (no text, no tool call). Continue the "
+    "task: call the tools you need, or give your final answer if the work "
+    "is done."
+)
+
+
+def _continue_nudge(final: IterationFinal) -> str | None:
+    """The nudge for a turn that cannot be a final answer, else None."""
+    if final.truncated:
+        return TRUNCATED_NUDGE
+    if not (final.final_content or "").strip():
+        return EMPTY_NUDGE
+    return None

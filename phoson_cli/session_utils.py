@@ -941,3 +941,25 @@ __all__ = [
     "close_plugins",
     "vllm_base_url",
 ]
+
+
+def model_request_options(config: PhosonConfig) -> dict[str, Any]:
+    """``ModelConfig`` options every main-agent request takes from config.
+
+    Shared by the interactive controller and one-shot mode so both send the
+    same reasoning effort, thinking replay and output cap: an unknown effort
+    string is dropped (the provider default applies) and
+    ``max_output_tokens=0`` keeps the library default.
+    """
+    from phoson_llm.schemas.inputs import REASONING_EFFORTS  # noqa: PLC0415
+
+    # getattr: callers and tests may pass a partial, config-like object.
+    effort = getattr(config, "reasoning_effort", None)
+    options: dict[str, Any] = {
+        "reasoning_effort": effort if effort in REASONING_EFFORTS else None,
+        "preserve_thinking": getattr(config, "preserve_thinking", None),
+    }
+    cap = getattr(config, "max_output_tokens", 0) or 0
+    if cap > 0:
+        options["max_tokens"] = cap
+    return options

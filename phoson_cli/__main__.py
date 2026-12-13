@@ -1061,6 +1061,7 @@ async def _run_oneshot(
         build_plugin_specs,
         build_system_prompt,
         engine_prompt_tools,
+        model_request_options,
     )
     from phoson_cli.guard_classifier import build_permission_classifier
     from phoson_cli.trace_middleware import TraceMiddleware
@@ -1163,6 +1164,9 @@ async def _run_oneshot(
                     # resends a growing history: a per-run id gives providers
                     # a stable prompt-cache / routing key for that loop.
                     session_id=f"oneshot-{uuid.uuid4().hex}",
+                    # Same effort / thinking replay / output cap as the
+                    # interactive loop: benchmarks run this path.
+                    **model_request_options(config),
                 ),
             )
         )
