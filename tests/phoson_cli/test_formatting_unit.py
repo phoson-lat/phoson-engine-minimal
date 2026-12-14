@@ -586,3 +586,17 @@ def test_render_done_line_estimates_tokens_per_second_without_usage() -> None:
         ended_at=datetime.datetime(2026, 9, 7, 14, 32),
     )
     assert "~50.0 tok/s" in _render(line)
+
+
+def test_render_done_line_partial_usage_is_not_a_measured_rate() -> None:
+    from types import SimpleNamespace as NS
+
+    steps = [
+        NS(kind="llm", duration_ms=1000, usage=NS(output=50)),
+        NS(kind="llm", duration_ms=2000, usage=NS(output=0)),
+    ]
+    result = AgentRunResult(
+        final_content="x" * 400, history=[], input_messages=[], steps=steps
+    )
+    output = _render(render_done_line(AgentDoneEvent(result=result), DARK))
+    assert "tok/s" not in output

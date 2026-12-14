@@ -265,31 +265,38 @@ def _tokens_per_second(steps: "list[Any]") -> float | None:
     """Output tokens / LLM generation time across the run's LLM steps.
 
     Tool steps are excluded so slow tools don't drag the rate down. Returns
-    ``None`` when there is nothing meaningful to report.
+    ``None`` unless *every* timed LLM step reported output tokens: partial
+    usage would otherwise show up as an unmarked, misleading measurement.
     """
     tokens = 0
     ms = 0
     for step in steps:
         if getattr(step, "kind", None) != "llm":
             continue
-        usage = getattr(step, "usage", None)
-        out = getattr(usage, "output", 0) or 0
         dur = getattr(step, "duration_ms", 0) or 0
-        if out > 0 and dur > 0:
-            tokens += out
-            ms += dur
+        if dur <= 0:
+            continue
+        out = getattr(getattr(step, "usage", None), "output", 0) or 0
+        if out <= 0:
+            return None
+        tokens += out
+        ms += dur
     if tokens <= 0 or ms <= 0:
         return None
     return tokens / (ms / 1000)
 
 
 def _estimated_tokens_per_second(steps: "list[Any]", text: str) -> float | None:
-    """Fallback for providers that report no usage: ~4 chars per token over
-    the last LLM step (the one that produced *text*)."""
+    """Fallback for providers that report no usage: ~4 chars per token.
+
+    Only when the run had a single LLM step, so *text* is known to come from
+    it; with several steps the producing step is ambiguous (a continuation
+    may have replaced or restored the answer), so no estimate is shown.
+    """
     llm = [s for s in steps if getattr(s, "kind", None) == "llm"]
-    if not llm or not text:
+    if len(llm) != 1 or not text:
         return None
-    ms = getattr(llm[-1], "duration_ms", 0) or 0
+    ms = getattr(llm[0], "duration_ms", 0) or 0
     if ms <= 0:
         return None
     return (len(text) / 4) / (ms / 1000)
