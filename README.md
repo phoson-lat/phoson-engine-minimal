@@ -455,8 +455,9 @@ PHOSON_MAX_OUTPUT_TOKENS=0      # max_tokens per LLM call; 0 = library default (
 ```
 
 `PHOSON_MAX_OUTPUT_TOKENS` (`max_output_tokens` in `config.toml`) caps each
-main-agent LLM call, except with `provider=chatgpt`: the subscription backend
-sets its own output budget and the request carries no limit. Reasoning models can spend the default 32768 tokens
+main-agent LLM call. It is ignored with `provider=chatgpt`: the subscription
+backend sets its own output budget, so the request carries no limit and local
+context budgeting keeps the default. Reasoning models can spend the default 32768 tokens
 thinking on one hard step; raise it when the model and provider allow. One-shot
 and interactive runs both apply it, along with `reasoning_effort` and
 `preserve_thinking` from the config.

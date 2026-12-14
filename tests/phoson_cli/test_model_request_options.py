@@ -92,3 +92,14 @@ def test_autonomous_prompt_adds_finish_checklist(tmp_path):
     assert auto.startswith(base)
     assert "# Working autonomously" in auto
     assert "symlinks" in auto
+
+
+def test_output_cap_is_not_applied_for_chatgpt():
+    from types import SimpleNamespace
+
+    from phoson_cli.session_utils import model_request_options
+
+    config = SimpleNamespace(provider="chatgpt", max_output_tokens=65536)
+    assert "max_tokens" not in model_request_options(config)
+    config.provider = "vllm"
+    assert model_request_options(config)["max_tokens"] == 65536

@@ -233,3 +233,14 @@ def test_nudge_merged_with_task_results_is_still_a_nudge() -> None:
     assert is_continue_nudge(merged)
     typed = Message(role="user", content=[TextBlock(text="fix the bug")])
     assert not is_continue_nudge(typed)
+
+
+@pytest.mark.asyncio
+async def test_blank_ending_after_textless_cut_is_truncated() -> None:
+    # Turn 1 is cut with no text (nudged, nothing saved); turn 2 is the last
+    # iteration and blank. The run was cut, so it must not read as complete.
+    chat = _ScriptedChat([_CUT, _EMPTY])
+    result = await _run(chat, max_iterations=2)
+
+    assert not result.final_content.strip()
+    assert result.truncated is True

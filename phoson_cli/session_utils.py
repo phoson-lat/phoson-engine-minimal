@@ -993,7 +993,10 @@ def model_request_options(config: PhosonConfig) -> dict[str, Any]:
     Shared by the interactive controller and one-shot mode so both send the
     same reasoning effort, thinking replay and output cap: an unknown effort
     string is dropped (the provider default applies) and
-    ``max_output_tokens=0`` keeps the library default.
+    ``max_output_tokens=0`` keeps the library default. The cap is not
+    applied with ``provider=chatgpt``: that adapter never sends it (the
+    subscription backend sets its own budget), and the summarizer would
+    still reserve context for it.
     """
     from phoson_llm.schemas.inputs import REASONING_EFFORTS  # noqa: PLC0415
 
@@ -1004,6 +1007,6 @@ def model_request_options(config: PhosonConfig) -> dict[str, Any]:
         "preserve_thinking": getattr(config, "preserve_thinking", None),
     }
     cap = getattr(config, "max_output_tokens", 0) or 0
-    if cap > 0:
+    if cap > 0 and getattr(config, "provider", None) != "chatgpt":
         options["max_tokens"] = cap
     return options

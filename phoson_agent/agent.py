@@ -555,6 +555,8 @@ class AgentEngine:
         empty_final_retries = 0
         # Last cut answer with text, returned if the budget runs out later.
         cut_answer: str | None = None
+        # A nudged turn was cut, so a blank ending means an unfinished run.
+        cut_nudged = False
 
         # Cache-aware tool masking (#148): when the catalog is over the
         # budget the bound ``definitions()`` goes through the chain —
@@ -656,6 +658,8 @@ class AgentEngine:
                             empty_final_retries,
                             self.max_empty_final_retries,
                         )
+                        if event.truncated:
+                            cut_nudged = True
                         if event.truncated and (event.final_content or "").strip():
                             cut_answer = event.final_content
                         _drop_empty_assistant_turn(history)
@@ -664,11 +668,13 @@ class AgentEngine:
                     iteration_done = True
                     final_text = event.final_content
                     truncated = event.truncated
-                    if cut_answer is not None and not (final_text or "").strip():
+                    if not (final_text or "").strip():
                         # Not nudged (last iteration or retries spent): a
-                        # blank turn must not discard the saved cut answer.
-                        final_text = cut_answer
-                        truncated = True
+                        # blank turn must not discard the saved cut answer,
+                        # nor report a run cut earlier as complete.
+                        if cut_answer is not None:
+                            final_text = cut_answer
+                        truncated = truncated or cut_nudged
                     result = AgentRunResult(
                         final_content=final_text,
                         history=history,
