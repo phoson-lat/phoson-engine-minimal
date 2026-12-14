@@ -84,9 +84,11 @@ async def test_unusable_turn_is_nudged_then_answered(first, nudge) -> None:
     assert result.final_content == "done"
     assert result.truncated is False
     assert len(chat.calls) == 2
-    # The unusable turn stays in the history, followed by the nudge.
+    # The nudge follows; a cut turn stays in the history, while an empty
+    # one is dropped (Gemini rejects a model turn with no parts).
     second = chat.calls[1]
-    assert second[-2].role == "assistant"
+    assert second[-1].content == nudge
+    assert all(m.role != "assistant" for m in second)
     assert _user_texts(second) == ["task", nudge]
 
 
@@ -147,3 +149,60 @@ async def test_consecutive_stalls_still_hit_the_cap() -> None:
     # Tool turn, then 2 nudged stalls; the third stall is the answer.
     assert len(chat.calls) == 4
     assert result.final_content.strip() == ""
+
+
+_CUT_TEXT = LLMDoneEvent(
+    content="The result is ", has_tool_calls=False, stop_reason="max_tokens"
+)
+
+
+@pytest.mark.asyncio
+async def test_cut_turn_with_text_stays_in_history() -> None:
+    chat = _ScriptedChat([_CUT_TEXT, _DONE])
+    result = await _run(chat)
+
+    assert result.final_content == "done"
+    second = chat.calls[1]
+    assert second[-2].role == "assistant"
+    assert second[-1].content == TRUNCATED_NUDGE
+    # The nudge asks for the whole answer, since it replaces the cut one.
+    assert "complete final answer again" in TRUNCATED_NUDGE
+
+
+@pytest.mark.asyncio
+async def test_cut_answer_is_returned_when_budget_runs_out() -> None:
+    # Turn 1 is cut with text and nudged; turn 2 runs a tool and uses the
+    # last iteration. The cut answer comes back instead of an error.
+    chat = _ScriptedChat([_CUT_TEXT, _TOOL])
+    result = await _run(chat, max_iterations=2)
+
+    assert result.final_content == "The result is "
+    assert result.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_later_answer_replaces_the_cut_fallback() -> None:
+    chat = _ScriptedChat([_CUT_TEXT, _TOOL, _DONE])
+    result = await _run(chat, max_iterations=5)
+
+    assert result.final_content == "done"
+    assert result.truncated is False
+
+
+def test_nudges_are_not_genuine_user_turns() -> None:
+    from phoson_agent.agent import is_continue_nudge
+    from phoson_agent.intent_guard import build_guard_context
+
+    nudges = [Message(role="user", content=n) for n in (TRUNCATED_NUDGE, EMPTY_NUDGE)]
+    assert all(is_continue_nudge(m) for m in nudges)
+    assert not is_continue_nudge(Message(role="user", content="fix the bug"))
+    guard = build_guard_context([Message(role="user", content="task"), *nudges])
+    assert [m.content for m in guard] == ["task"]
+
+
+def test_code_mode_keeps_its_positional_slot() -> None:
+    from dataclasses import fields
+
+    names = [f.name for f in fields(AgentEngine) if f.init]
+    assert names.index("code_mode") == names.index("stream_retry_delay") + 1
+    assert names[-1] == "max_empty_final_retries"

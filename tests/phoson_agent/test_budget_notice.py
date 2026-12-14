@@ -100,3 +100,12 @@ async def test_messages_pass_through_untouched():
 def test_rejects_bad_arguments(kwargs):
     with pytest.raises(ValueError):
         BudgetNoticeMiddleware(**kwargs)
+
+
+def test_subagents_do_not_inherit_the_budget_notice():
+    from phoson_cli.tools.subagent import _child_middlewares
+
+    notice = BudgetNoticeMiddleware(max_iterations=10)
+    other = object()
+    assert _child_middlewares([other, notice]) == [other]
+    assert _child_middlewares(None) == []

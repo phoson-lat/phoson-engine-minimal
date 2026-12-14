@@ -34,6 +34,7 @@ from phoson_agent import (
     AgentToolDoneEvent,
     AgentToolStartEvent,
 )
+from phoson_agent.agent import is_continue_nudge
 from phoson_llm.schemas import (
     Message,
     TextBlock,
@@ -2585,6 +2586,9 @@ class SessionController:
                 i
                 for i in range(len(node_path) - 1, -1, -1)
                 if node_path[i].message.role == "user"
+                # Engine nudges are not turns the user sent (undo would
+                # stop mid-turn on them).
+                and not is_continue_nudge(node_path[i].message)
             ),
             None,
         )
@@ -2640,6 +2644,9 @@ class SessionController:
             # not genuine turns — never offer them as rewind targets (#212).
             # This also catches env nodes persisted before the leak fix.
             if is_env_context(message):
+                continue
+            # Engine nudges after a cut or empty turn are not user turns.
+            if is_continue_nudge(message):
                 continue
             content = message.content
             if isinstance(content, str):

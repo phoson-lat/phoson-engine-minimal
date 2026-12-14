@@ -130,11 +130,17 @@ def parse_guard_verdict(text: Any) -> GuardDecision:
     return GuardDecision(first, first_line[:200])
 
 
+#: Opening of the engine's own nudge after a cut or empty turn (see
+#: ``phoson_agent.agent``). It asks the model to keep generating; it is not
+#: the user's intent and must not crowd real turns out of the guardian.
+CONTINUE_NUDGE_PREFIX = "[CONTINUE]"
+
 #: Openings of autonomous turns the host writes as ``role="user"`` messages
-#: (monitor / background-job / peer wakes, background-task results). Their
-#: text comes from commands, files or other agents — attacker-reachable — so
-#: it must never count as the user's own intent (S4).
+#: (monitor / background-job / peer wakes, background-task results, engine
+#: nudges). Wake text comes from commands, files or other agents —
+#: attacker-reachable — so it must never count as the user's own intent (S4).
 AUTONOMOUS_TURN_PREFIXES: tuple[str, ...] = (
+    CONTINUE_NUDGE_PREFIX,
     "[MONITOR EVENTS]",
     "[BACKGROUND JOB EVENTS]",
     "[PEER MESSAGES]",
@@ -261,6 +267,7 @@ def build_guard_messages(
 
 __all__ = [
     "AUTONOMOUS_TURN_PREFIXES",
+    "CONTINUE_NUDGE_PREFIX",
     "GUARD_ALLOW",
     "GUARD_DENY",
     "GUARD_SYSTEM_PROMPT",

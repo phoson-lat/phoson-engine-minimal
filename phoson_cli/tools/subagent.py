@@ -533,7 +533,7 @@ async def _run_one_subagent(
         sub_engine = AgentEngine(
             chat=_clone_chat(chat),
             tools=selected_tools,
-            middlewares=list(middlewares) if middlewares else [],
+            middlewares=_child_middlewares(middlewares),
             context=_subagent_context(
                 safe_mode=safe_mode,
                 bash_confirmation=bash_confirmation,
@@ -656,6 +656,22 @@ _AGENT_INJECT = [
     "task_manager",
 ]
 _AGENTS_INJECT = _AGENT_INJECT + ["subagent_max_parallel"]
+
+
+def _child_middlewares(middlewares: Any) -> list:
+    """The parent's chain for a sub-engine, minus parent-run-only state.
+
+    The permission gate (and plugin middlewares) must reach sub-agents, but
+    :class:`BudgetNoticeMiddleware` tracks the parent run's steps and clock:
+    a child's start would reset them and its tool calls would use up the
+    parent's warnings.
+    """
+    from phoson_agent.middleware import BudgetNoticeMiddleware
+
+    return [
+        mw for mw in (middlewares or []) if not isinstance(mw, BudgetNoticeMiddleware)
+    ]
+
 
 #: Description the LLM sees for the ``timeout`` parameter (the @tool schema
 #: is built from the annotations, not the docstring).
@@ -956,7 +972,7 @@ async def agents(
                 sub_engine = AgentEngine(
                     chat=_clone_chat(chat),
                     tools=selected_tools_list,
-                    middlewares=list(middlewares) if middlewares else [],
+                    middlewares=_child_middlewares(middlewares),
                     context=_subagent_context(
                         safe_mode=safe_mode,
                         bash_confirmation=bash_confirmation,
