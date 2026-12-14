@@ -662,14 +662,21 @@ class AgentEngine:
                         history.append(Message(role="user", content=nudge))
                         continue
                     iteration_done = True
+                    final_text = event.final_content
+                    truncated = event.truncated
+                    if cut_answer is not None and not (final_text or "").strip():
+                        # Not nudged (last iteration or retries spent): a
+                        # blank turn must not discard the saved cut answer.
+                        final_text = cut_answer
+                        truncated = True
                     result = AgentRunResult(
-                        final_content=event.final_content,
+                        final_content=final_text,
                         history=history,
                         input_messages=input_snapshot,
                         steps=steps,
                         total_cost_usd=total_cost_usd,
                         total_credits=total_credits,
-                        truncated=event.truncated,
+                        truncated=truncated,
                     )
                     yield await self._prepare_event(AgentDoneEvent(result=result))
                     return
@@ -732,12 +739,18 @@ EMPTY_NUDGE = (
 
 
 def is_continue_nudge(message: Message) -> bool:
-    """True for a nudge the engine wrote, not a turn the user sent."""
-    return (
-        message.role == "user"
-        and isinstance(message.content, str)
-        and message.content.startswith(CONTINUE_NUDGE_PREFIX)
-    )
+    """True for a nudge the engine wrote, not a turn the user sent.
+
+    Background-task delivery can merge results into the nudge, turning it
+    into block content; the nudge text then leads the first text block.
+    """
+    if message.role != "user":
+        return False
+    content = message.content
+    if isinstance(content, str):
+        return content.startswith(CONTINUE_NUDGE_PREFIX)
+    first_text = next((b.text for b in content if isinstance(b, TextBlock)), "")
+    return first_text.startswith(CONTINUE_NUDGE_PREFIX)
 
 
 def _drop_empty_assistant_turn(history: list[Message]) -> None:

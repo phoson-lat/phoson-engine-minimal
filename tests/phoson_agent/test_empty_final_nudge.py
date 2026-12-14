@@ -206,3 +206,30 @@ def test_code_mode_keeps_its_positional_slot() -> None:
     names = [f.name for f in fields(AgentEngine) if f.init]
     assert names.index("code_mode") == names.index("stream_retry_delay") + 1
     assert names[-1] == "max_empty_final_retries"
+
+
+@pytest.mark.asyncio
+async def test_blank_last_turn_keeps_the_cut_answer() -> None:
+    # Turn 1 is cut with text and nudged; turn 2 is the last iteration and
+    # comes back blank, so it is not nudged: the cut answer is returned.
+    chat = _ScriptedChat([_CUT_TEXT, _EMPTY])
+    result = await _run(chat, max_iterations=2)
+
+    assert result.final_content == "The result is "
+    assert result.truncated is True
+
+
+def test_nudge_merged_with_task_results_is_still_a_nudge() -> None:
+    from phoson_agent.agent import is_continue_nudge
+    from phoson_llm.schemas import TextBlock
+
+    merged = Message(
+        role="user",
+        content=[
+            TextBlock(text=EMPTY_NUDGE),
+            TextBlock(text="<background-task-results>...</background-task-results>"),
+        ],
+    )
+    assert is_continue_nudge(merged)
+    typed = Message(role="user", content=[TextBlock(text="fix the bug")])
+    assert not is_continue_nudge(typed)
