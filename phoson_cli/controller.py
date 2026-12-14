@@ -34,8 +34,8 @@ from phoson_agent import (
     AgentToolDoneEvent,
     AgentToolStartEvent,
 )
+from phoson_agent.agent import is_continue_nudge
 from phoson_llm.schemas import (
-    REASONING_EFFORTS,
     Message,
     TextBlock,
     ModelConfig,
@@ -104,6 +104,7 @@ from .session_utils import (
     build_system_prompt,
     engine_prompt_tools,
     engine_visible_tools,
+    model_request_options,
     build_context_resolver,
 )
 from .shell_context import ShellContext, format_shell_context
@@ -1544,9 +1545,6 @@ class SessionController:
             # any point from here keeps the prompt (and leaves the session
             # orphan-checkable on the next resume — #129).
             await self._checkpoint()
-            reasoning_effort = self.config.reasoning_effort
-            if reasoning_effort not in REASONING_EFFORTS:
-                reasoning_effort = None
             # Mirror the *visible* tool set (masking-aware, #148) into the
             # summarizer at run start so the in-flight estimate and the
             # auto-compact gate count what the LLM actually receives — the
@@ -1566,14 +1564,12 @@ class SessionController:
                     env_block=await self._session_env_block(),
                     project=Path(self._session_cwd()),
                 ),
-                reasoning_effort=reasoning_effort,
                 # Stable per-conversation key: OpenRouter uses it for sticky
                 # routing so the upstream prompt cache stays warm (G2 / #69).
                 session_id=self._session.tree.session_id,
-                # Re-send captured assistant reasoning on later turns (#134).
-                # Tri-state from PHOSON_PRESERVE_THINKING / config.toml: None =
-                # the adapter decides, True = force, False = never.
-                preserve_thinking=self.config.preserve_thinking,
+                # Reasoning effort, thinking replay (#134: None = the adapter
+                # decides) and output cap, shared with one-shot mode.
+                **model_request_options(self.config),
             )
 
             await self._refresh_context_window()
@@ -2590,6 +2586,9 @@ class SessionController:
                 i
                 for i in range(len(node_path) - 1, -1, -1)
                 if node_path[i].message.role == "user"
+                # Engine nudges are not turns the user sent (undo would
+                # stop mid-turn on them).
+                and not is_continue_nudge(node_path[i].message)
             ),
             None,
         )
@@ -2645,6 +2644,9 @@ class SessionController:
             # not genuine turns — never offer them as rewind targets (#212).
             # This also catches env nodes persisted before the leak fix.
             if is_env_context(message):
+                continue
+            # Engine nudges after a cut or empty turn are not user turns.
+            if is_continue_nudge(message):
                 continue
             content = message.content
             if isinstance(content, str):

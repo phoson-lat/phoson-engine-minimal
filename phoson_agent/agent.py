@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator
 from phoson_agent._loop import AgentLoop
 from phoson_llm.schemas import (
     Message,
+    TextBlock,
     ModelConfig,
     ToolCallEvent,
     ToolDefinition,
@@ -61,6 +62,7 @@ from phoson_agent.exceptions import (
 )
 from phoson_agent.middleware import AgentMiddleware
 from phoson_agent._tool_runner import ToolRunner
+from phoson_agent.intent_guard import CONTINUE_NUDGE_PREFIX
 from phoson_agent.plugin_loader import load_plugin
 from phoson_agent.reasoning_effort import EffortScheduler
 
@@ -142,6 +144,20 @@ class AgentEngine:
             adds a ``run_code`` tool whose Python scripts call the other
             tools as functions, through the same permission gate, and only
             return what they print. ``None`` (the default) disables it.
+        max_empty_final_retries: How many times in a row a run may be nudged
+            to go on when a turn ends with no tool call and nothing usable:
+            cut at the output-token limit, or with empty text. Reasoning
+            models do this when a long thought eats the whole output budget;
+            taking that turn as the final answer ends the task mid-work. The
+            turn stays in the history (an empty one is dropped: some
+            providers reject an assistant turn with no parts), a short user
+            message starting with :data:`CONTINUE_NUDGE_PREFIX` asks the
+            model to continue, and the nudge counts as an iteration (never
+            the last one). A cut answer with text is kept as a fallback: if
+            the run then reaches ``max_iterations``, it is returned with
+            ``truncated=True`` instead of an error. The count resets once the
+            model calls a tool again, so isolated stalls in a long task each
+            get their nudges. ``0`` disables it.
 
     The ``tools`` and ``middlewares`` lists are copied at construction:
     plugin contributions are added to the engine's own lists, never to the
@@ -160,6 +176,8 @@ class AgentEngine:
     max_stream_retries: int = 1
     stream_retry_delay: float = 1.0
     code_mode: CodeModeConfig | None = field(default=None, repr=False)
+    # After ``code_mode`` so positional callers keep their binding.
+    max_empty_final_retries: int = 2
 
     # Internal state
     _history: list[Message] = field(default_factory=list, init=False, repr=False)
@@ -533,6 +551,12 @@ class AgentEngine:
         # previous iteration produced an error (see the loop below).
         iteration_index = 0
         last_tool_error = False
+        # Consecutive nudges; reset by any turn that runs a tool.
+        empty_final_retries = 0
+        # Last cut answer with text, returned if the budget runs out later.
+        cut_answer: str | None = None
+        # A nudged turn was cut, so a blank ending means an unfinished run.
+        cut_nudged = False
 
         # Cache-aware tool masking (#148): when the catalog is over the
         # budget the bound ``definitions()`` goes through the chain —
@@ -606,8 +630,12 @@ class AgentEngine:
                 # Track tool failures for the sandwich's verification phase:
                 # the iteration *after* a failed tool call is a verification
                 # step (the model needs to reason about the failure).
-                if isinstance(event, AgentToolDoneEvent) and event.error is not None:
-                    tool_error_this_iteration = True
+                if isinstance(event, AgentToolDoneEvent):
+                    # The model is working again: its next stall gets the
+                    # full nudge budget.
+                    empty_final_retries = 0
+                    if event.error is not None:
+                        tool_error_this_iteration = True
 
                 if isinstance(event, IterationCost):
                     total_cost_usd += event.cost_usd
@@ -615,15 +643,46 @@ class AgentEngine:
                     continue
 
                 if isinstance(event, IterationFinal):
+                    nudge = _continue_nudge(event)
+                    # Never on the last iteration: a cut answer beats a
+                    # max_iterations error with no answer at all.
+                    if (
+                        nudge is not None
+                        and empty_final_retries < self.max_empty_final_retries
+                        and iteration_index + 1 < self.max_iterations
+                    ):
+                        empty_final_retries += 1
+                        logger.info(
+                            "Turn ended %s; asking the model to continue (%d/%d)",
+                            "at max_tokens" if event.truncated else "empty",
+                            empty_final_retries,
+                            self.max_empty_final_retries,
+                        )
+                        if event.truncated:
+                            cut_nudged = True
+                        if event.truncated and (event.final_content or "").strip():
+                            cut_answer = event.final_content
+                        _drop_empty_assistant_turn(history)
+                        history.append(Message(role="user", content=nudge))
+                        continue
                     iteration_done = True
+                    final_text = event.final_content
+                    truncated = event.truncated
+                    if not (final_text or "").strip():
+                        # Not nudged (last iteration or retries spent): a
+                        # blank turn must not discard the saved cut answer,
+                        # nor report a run cut earlier as complete.
+                        if cut_answer is not None:
+                            final_text = cut_answer
+                        truncated = truncated or cut_nudged
                     result = AgentRunResult(
-                        final_content=event.final_content,
+                        final_content=final_text,
                         history=history,
                         input_messages=input_snapshot,
                         steps=steps,
                         total_cost_usd=total_cost_usd,
                         total_credits=total_credits,
-                        truncated=event.truncated,
+                        truncated=truncated,
                     )
                     yield await self._prepare_event(AgentDoneEvent(result=result))
                     return
@@ -642,6 +701,20 @@ class AgentEngine:
             if iteration_done:
                 return
 
+        if cut_answer is not None:
+            # A nudged cut answer beats a max_iterations error with none.
+            result = AgentRunResult(
+                final_content=cut_answer,
+                history=history,
+                input_messages=input_snapshot,
+                steps=steps,
+                total_cost_usd=total_cost_usd,
+                total_credits=total_credits,
+                truncated=True,
+            )
+            yield await self._prepare_event(AgentDoneEvent(result=result))
+            return
+
         yield await self._prepare_event(
             AgentErrorEvent(
                 message=(
@@ -652,3 +725,66 @@ class AgentEngine:
                 retryable=False,
             )
         )
+
+
+#: User message sent when a turn was cut at the output-token limit. The
+#: final answer that follows replaces the cut one, so ask for all of it.
+TRUNCATED_NUDGE = (
+    f"{CONTINUE_NUDGE_PREFIX} Your last response hit the output token limit "
+    "before you finished, so it was cut off. Continue the task: keep your "
+    "reasoning short and call the tools you need. If the work is done, give "
+    "your complete final answer again from the start: it replaces the cut one."
+)
+
+#: User message sent when a turn came back with no text and no tool call.
+EMPTY_NUDGE = (
+    f"{CONTINUE_NUDGE_PREFIX} Your last response was empty (no text, no tool "
+    "call). Continue the task: call the tools you need, or give your final "
+    "answer if the work is done."
+)
+
+
+def is_continue_nudge(message: Message) -> bool:
+    """True for a nudge the engine wrote, not a turn the user sent.
+
+    Background-task delivery can merge results into the nudge, turning it
+    into block content; the nudge text then leads the first text block.
+    """
+    if message.role != "user":
+        return False
+    content = message.content
+    if isinstance(content, str):
+        return content.startswith(CONTINUE_NUDGE_PREFIX)
+    first_text = next((b.text for b in content if isinstance(b, TextBlock)), "")
+    return first_text.startswith(CONTINUE_NUDGE_PREFIX)
+
+
+def _drop_empty_assistant_turn(history: list[Message]) -> None:
+    """Remove a trailing assistant turn with no text and no tool call.
+
+    Gemini rejects a model turn with no parts (``contents.parts must not be
+    empty``), and the turn carries nothing the model needs to continue.
+    """
+    if not history:
+        return
+    last = history[-1]
+    if last.role != "assistant":
+        return
+    content = last.content
+    if isinstance(content, str):
+        empty = not content.strip()
+    else:
+        empty = all(
+            isinstance(block, TextBlock) and not block.text.strip() for block in content
+        )
+    if empty:
+        history.pop()
+
+
+def _continue_nudge(final: IterationFinal) -> str | None:
+    """The nudge for a turn that cannot be a final answer, else None."""
+    if final.truncated:
+        return TRUNCATED_NUDGE
+    if not (final.final_content or "").strip():
+        return EMPTY_NUDGE
+    return None

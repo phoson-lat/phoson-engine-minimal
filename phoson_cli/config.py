@@ -167,6 +167,12 @@ class PhosonConfig:
     # 600s; ``0`` disables the budget (unlimited) for those who want it.
     # Interactive mode ignores this entirely — Esc remains the escape.
     run_budget_seconds: float = 600.0
+    # ── Output-token cap per LLM call ────────────────────────────────────
+    # ``max_tokens`` sent with every main-agent request. ``0`` keeps the
+    # library default (32768). Reasoning models can spend that whole budget
+    # thinking on a hard step; raise it when the model and provider allow
+    # (the model's own limit and the context window still apply).
+    max_output_tokens: int = 0
     # ── Doom-loop detection (#142) ──────────────────────────────────────
     # The DoomLoopMiddleware counts how many times in a row the *same*
     # tool call (name + normalized args) fails. After ``loop_detect_n``
@@ -1132,6 +1138,12 @@ def load_config() -> PhosonConfig:
             fd,
             d.run_budget_seconds,
         ),
+        max_output_tokens=_resolve_int(
+            "PHOSON_MAX_OUTPUT_TOKENS",
+            "max_output_tokens",
+            fd,
+            d.max_output_tokens,
+        ),
         loop_detect_n=_resolve_int(
             "PHOSON_LOOP_DETECT_N", "loop_detect_n", fd, d.loop_detect_n
         ),
@@ -1495,6 +1507,11 @@ def validate_config(config: PhosonConfig) -> None:
         raise PhosonConfigError(
             "run_budget_seconds must be 0 (disabled) or greater, "
             f"got {config.run_budget_seconds!r}"
+        )
+    if config.max_output_tokens < 0:
+        raise PhosonConfigError(
+            "max_output_tokens must be 0 (library default) or greater, "
+            f"got {config.max_output_tokens!r}"
         )
     if config.code_mode_sandbox not in ("auto", "required", "off"):
         raise PhosonConfigError(

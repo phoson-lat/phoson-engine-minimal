@@ -403,3 +403,25 @@ def test_run_budget_default_is_600() -> None:
     from phoson_cli.config import PhosonConfig
 
     assert PhosonConfig().run_budget_seconds == 600.0
+
+
+def test_oneshot_chain_has_budget_notice_before_permission(monkeypatch):
+    """One-shot adds the budget notice; permission still closes the chain."""
+    from phoson_agent.middleware import BudgetNoticeMiddleware
+    from phoson_cli.session_utils import build_middlewares
+
+    config = PhosonConfig()
+    perm = PermissionMiddleware(PermissionPolicy())
+    chain = build_middlewares(
+        config=config,
+        offload=None,
+        summarizer=None,
+        permission=perm,
+        budget_notice=True,
+    )
+    assert isinstance(chain[-2], BudgetNoticeMiddleware)
+    assert chain[-1] is perm
+    plain = build_middlewares(
+        config=config, offload=None, summarizer=None, permission=perm
+    )
+    assert not any(isinstance(m, BudgetNoticeMiddleware) for m in plain)

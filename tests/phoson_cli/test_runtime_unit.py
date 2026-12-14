@@ -132,7 +132,10 @@ async def test_oneshot_and_controller_share_the_middleware_chain(tmp_path) -> No
             for mw in controller._middlewares
             if type(mw).__name__ != "TaskDeliveryMiddleware"
         ]
-        assert captured["oneshot"] == interactive
+        # One-shot adds the budget notice (it ends hard at its limits).
+        oneshot = [n for n in captured["oneshot"] if n != "BudgetNoticeMiddleware"]
+        assert len(oneshot) == len(captured["oneshot"]) - 1
+        assert oneshot == interactive
         # One-shot used to ignore ``reasoning_sandwich`` entirely.
         assert captured["effort_scheduler"] is not None
     finally:

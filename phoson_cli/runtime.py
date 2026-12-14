@@ -86,6 +86,7 @@ def build_engine_runtime(
     workspace: str | None = None,
     extra_tools: Iterable[AgentTool] = (),
     extra_middlewares: Iterable[AgentMiddleware] = (),
+    budget_notice: bool = False,
     engine_factory: Callable[..., AgentEngine] = AgentEngine,
 ) -> EngineRuntime:
     """Build the engine and its host-independent context.
@@ -106,6 +107,8 @@ def build_engine_runtime(
             them.
         extra_middlewares: Appended after the shared chain (e.g. the
             one-shot ``TraceMiddleware``, which only observes events).
+        budget_notice: Warn the model as the run nears its limits (one-shot;
+            see :func:`~phoson_cli.session_utils.build_middlewares`).
         engine_factory: Engine constructor; callers pass their module-level
             ``AgentEngine`` so tests patching it at the call site still work.
     """
@@ -120,6 +123,7 @@ def build_engine_runtime(
         offload=offload,
         summarizer=summarizer,
         permission=permission,
+        budget_notice=budget_notice,
     )
     middlewares.extend(extra_middlewares)
 

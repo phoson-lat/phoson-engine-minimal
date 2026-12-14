@@ -21,6 +21,7 @@ from phoson_agent import Plugin
 from phoson_agent.middleware import (
     AgentMiddleware,
     DoomLoopMiddleware,
+    BudgetNoticeMiddleware,
     EnvironmentalContextMiddleware,
 )
 from phoson_agent.permissions import PermissionMiddleware
@@ -364,6 +365,7 @@ def build_system_prompt(
     *,
     env_block: str | None = None,
     project: Path | None = None,
+    autonomous: bool = False,
 ) -> str:
     """Build the system prompt for the loaded tools.
 
@@ -388,6 +390,10 @@ def build_system_prompt(
     via ``asyncio.to_thread``) resolve the git ``# Environment`` section
     **off the event loop** and hand it in; when omitted it is resolved here,
     synchronously and bounded by :data:`_GIT_TIMEOUT_SECONDS`.
+
+    ``autonomous`` appends :data:`_AUTONOMOUS_BLOCK`, the finish checklist
+    for runs nobody watches (one-shot ``-p``): check the work against the
+    task, not only against the agent's own tests, before answering.
     """
     # Accept names as well as tool objects; useful for callers that only need
     # prompt guidance based on the registered tool catalog.
@@ -466,7 +472,7 @@ def build_system_prompt(
     # the network; keep it off for tool sets that can do neither.
     safety_block = _SAFETY_BLOCK if {"bash", "web_fetch"} & tool_names else ""
 
-    return _SYSTEM_PROMPT_TEMPLATE.format(
+    prompt = _SYSTEM_PROMPT_TEMPLATE.format(
         cwd=cwd,
         so=sys.platform,
         time=f"{local_time} Current timezone is: {tz_label}",
@@ -479,6 +485,33 @@ def build_system_prompt(
         env_block=env_block,
         safety_block=safety_block,
     )
+    if autonomous:
+        prompt += _AUTONOMOUS_BLOCK
+    return prompt
+
+
+#: Finish checklist for unattended runs (one-shot ``-p``). Each item answers
+#: a failure seen in Terminal-Bench runs: self-tests that skipped the hard
+#: cases, changed default parameters, a forbidden approach, and a
+#: deliverable left as a symlink the grader could not copy.
+_AUTONOMOUS_BLOCK = (
+    "\n\n# Working autonomously\n"
+    "Nobody will answer questions during this run: make reasonable decisions "
+    "and carry the task through to the end. Before you give your final "
+    "answer, check the work against the task statement, not only against "
+    "your own tests:\n"
+    "- Re-read the task and confirm every requirement and constraint is met. "
+    "If it rules out an approach, do not use it.\n"
+    "- Keep default parameters, methods and settings unless the task asks "
+    "for different ones.\n"
+    "- Make your tests cover the hard and edge cases the task describes; "
+    "never skip or relax cases to get a pass.\n"
+    "- Look at the deliverables where the task expects them: right paths and "
+    "names, regular files rather than symlinks, no scratch files left there.\n"
+    "- Keep test runs short: a small representative check first, long runs "
+    "only when they are needed.\n"
+    "Then give a short final answer that says what you did."
+)
 
 
 def engine_visible_tools(engine: Any) -> list:
@@ -874,6 +907,7 @@ def build_middlewares(
     offload: OffloadMiddleware | None,
     summarizer: SummarizationMiddleware | None,
     permission: PermissionMiddleware,
+    budget_notice: bool = False,
 ) -> list[AgentMiddleware]:
     """Assemble the shared middleware chain for an :class:`AgentEngine`.
 
@@ -907,6 +941,9 @@ def build_middlewares(
             excludes it from the chain).
         summarizer: Summarization middleware to include (None excludes it).
         permission: The permission gate — always appended last.
+        budget_notice: Add a :class:`BudgetNoticeMiddleware` (one-shot
+            runs, which end hard at ``max_iterations`` or the wall-clock
+            budget), just before the permission gate.
 
     Returns:
         The ordered list to pass to ``AgentEngine(middlewares=...)``.
@@ -927,6 +964,13 @@ def build_middlewares(
         chain.append(
             DoomLoopMiddleware(n=config.loop_detect_n, mode=config.loop_detect_mode)
         )
+    if budget_notice:
+        chain.append(
+            BudgetNoticeMiddleware(
+                max_iterations=config.max_iterations,
+                run_budget_seconds=config.run_budget_seconds,
+            )
+        )
     chain.append(permission)
     return chain
 
@@ -941,3 +985,28 @@ __all__ = [
     "close_plugins",
     "vllm_base_url",
 ]
+
+
+def model_request_options(config: PhosonConfig) -> dict[str, Any]:
+    """``ModelConfig`` options every main-agent request takes from config.
+
+    Shared by the interactive controller and one-shot mode so both send the
+    same reasoning effort, thinking replay and output cap: an unknown effort
+    string is dropped (the provider default applies) and
+    ``max_output_tokens=0`` keeps the library default. The cap is not
+    applied with ``provider=chatgpt``: that adapter never sends it (the
+    subscription backend sets its own budget), and the summarizer would
+    still reserve context for it.
+    """
+    from phoson_llm.schemas.inputs import REASONING_EFFORTS  # noqa: PLC0415
+
+    # getattr: callers and tests may pass a partial, config-like object.
+    effort = getattr(config, "reasoning_effort", None)
+    options: dict[str, Any] = {
+        "reasoning_effort": effort if effort in REASONING_EFFORTS else None,
+        "preserve_thinking": getattr(config, "preserve_thinking", None),
+    }
+    cap = getattr(config, "max_output_tokens", 0) or 0
+    if cap > 0 and getattr(config, "provider", None) != "chatgpt":
+        options["max_tokens"] = cap
+    return options

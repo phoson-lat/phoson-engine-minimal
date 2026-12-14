@@ -451,7 +451,16 @@ never in these variables.
 
 ```env
 PHOSON_RUN_BUDGET_SECONDS=600   # one-shot wall-clock cap (s); 0 = unlimited
+PHOSON_MAX_OUTPUT_TOKENS=0      # max_tokens per LLM call; 0 = library default (32768)
 ```
+
+`PHOSON_MAX_OUTPUT_TOKENS` (`max_output_tokens` in `config.toml`) caps each
+main-agent LLM call. It is ignored with `provider=chatgpt`: the subscription
+backend sets its own output budget, so the request carries no limit and local
+context budgeting keeps the default. Reasoning models can spend the default 32768 tokens
+thinking on one hard step; raise it when the model and provider allow. One-shot
+and interactive runs both apply it, along with `reasoning_effort` and
+`preserve_thinking` from the config.
 
 `PHOSON_RUN_BUDGET_SECONDS` caps the whole *run* in non-interactive mode
 (one-shot / piped stdin) — interactive runs have no such cap (`Esc` is the
