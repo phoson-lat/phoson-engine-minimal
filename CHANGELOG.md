@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.69.0 (2026-12-14)
+
+One-shot runs (`phoson-cli -p`) finish cleanly instead of stopping on a cut-off or empty turn, and the turn-end line shows the generation speed.
+
+### Feat
+
+- **cli**: the turn-end line shows tokens per second next to the cost and end time (`ended 23:38 · 58.3 tok/s`). It is output tokens over LLM time, so slow tools do not lower it. When the provider reports no usage, a single-step run shows an estimate marked `~`; with several steps nothing is shown rather than a misleading figure. ([#339](https://github.com/phoson-lat/phoson-engine-minimal/pull/339))
+- **cli**: `PHOSON_MAX_OUTPUT_TOKENS` (`max_output_tokens` in `config.toml`) caps `max_tokens` per LLM call; `0` keeps the library default. It is ignored with `provider=chatgpt`. ([#338](https://github.com/phoson-lat/phoson-engine-minimal/pull/338))
+- **cli**: one-shot runs get a `[budget]` note on the next tool result after 75% and 90% of the steps or the wall-clock budget, and a finish checklist in the system prompt. ([#338](https://github.com/phoson-lat/phoson-engine-minimal/pull/338))
+
+### Fix
+
+- **agent**: a turn cut at `max_tokens` or left empty no longer ends the run: the agent asks the model to continue, up to 2 times in a row (a turn that runs a tool resets the count, and the last iteration is never nudged). A usable cut answer is kept over a blank final turn and the run is marked truncated. ([#338](https://github.com/phoson-lat/phoson-engine-minimal/pull/338))
+- **cli**: one-shot runs honour `reasoning_effort` and thinking replay, which only the interactive loop sent before. ([#338](https://github.com/phoson-lat/phoson-engine-minimal/pull/338))
+- **cli**: `/undo` no longer treats the automatic continuation prompts as user turns. ([#338](https://github.com/phoson-lat/phoson-engine-minimal/pull/338))
+
 ## v0.68.3 (2026-12-12)
 
 The ChatGPT provider now reuses its prompt cache across turns, and sub-agents and `phoson run` get a cache key of their own.
