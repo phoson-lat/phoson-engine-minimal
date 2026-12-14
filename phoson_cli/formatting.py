@@ -261,6 +261,47 @@ def format_timestamp(
     return f"{day} {dt.year} {clock}"
 
 
+def _tokens_per_second(steps: "list[Any]") -> float | None:
+    """Output tokens / LLM generation time across the run's LLM steps.
+
+    Tool steps are excluded so slow tools don't drag the rate down. Returns
+    ``None`` unless *every* timed LLM step reported output tokens: partial
+    usage would otherwise show up as an unmarked, misleading measurement.
+    """
+    tokens = 0
+    ms = 0
+    for step in steps:
+        if getattr(step, "kind", None) != "llm":
+            continue
+        dur = getattr(step, "duration_ms", 0) or 0
+        if dur <= 0:
+            continue
+        out = getattr(getattr(step, "usage", None), "output", 0) or 0
+        if out <= 0:
+            return None
+        tokens += out
+        ms += dur
+    if tokens <= 0 or ms <= 0:
+        return None
+    return tokens / (ms / 1000)
+
+
+def _estimated_tokens_per_second(steps: "list[Any]", text: str) -> float | None:
+    """Fallback for providers that report no usage: ~4 chars per token.
+
+    Only when the run had a single LLM step, so *text* is known to come from
+    it; with several steps the producing step is ambiguous (a continuation
+    may have replaced or restored the answer), so no estimate is shown.
+    """
+    llm = [s for s in steps if getattr(s, "kind", None) == "llm"]
+    if len(llm) != 1 or not text:
+        return None
+    ms = getattr(llm[0], "duration_ms", 0) or 0
+    if ms <= 0:
+        return None
+    return (len(text) / 4) / (ms / 1000)
+
+
 def render_done_line(
     event: AgentDoneEvent, theme: Theme, *, ended_at: "datetime.datetime | None" = None
 ) -> Text | None:
@@ -284,6 +325,13 @@ def render_done_line(
     if r.total_cost_usd > 0:
         parts.append(f"${r.total_cost_usd:.5f}")
     parts.append(f"ended {format_timestamp(ended)}")
+    tps = _tokens_per_second(r.steps)
+    if tps is not None:
+        parts.append(f"{tps:.1f} tok/s")
+    else:
+        est = _estimated_tokens_per_second(r.steps, r.final_content)
+        if est is not None:
+            parts.append(f"~{est:.1f} tok/s")
     line = Text()
     if r.truncated:
         line.append("  ⚠ truncated", style=theme.warn)
