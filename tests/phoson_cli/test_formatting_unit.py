@@ -548,3 +548,37 @@ def test_subagent_tasks_from_args_single_and_multi() -> None:
     assert subagent_tasks_from_args("agent", {"task": "do X"}) == ["do X"]
     assert subagent_tasks_from_args("agents", {"tasks": ["a", "b"]}) == ["a", "b"]
     assert subagent_tasks_from_args("agent", {}) == []
+
+
+def test_render_done_line_shows_tokens_per_second() -> None:
+    import datetime
+    from types import SimpleNamespace as NS
+
+    steps = [
+        NS(kind="llm", duration_ms=1000, usage=NS(output=50)),
+        NS(kind="tool", duration_ms=9000, usage=None),
+        NS(kind="llm", duration_ms=1000, usage=NS(output=70)),
+    ]
+    result = AgentRunResult(
+        final_content="x", history=[], input_messages=[], steps=steps
+    )
+    line = render_done_line(
+        AgentDoneEvent(result=result), DARK, ended_at=datetime.datetime(2026, 9, 7, 14, 32)
+    )
+    assert "60.0 tok/s" in _render(line)
+
+
+def test_render_done_line_estimates_tokens_per_second_without_usage() -> None:
+    import datetime
+    from types import SimpleNamespace as NS
+
+    result = AgentRunResult(
+        final_content="x" * 400,
+        history=[],
+        input_messages=[],
+        steps=[NS(kind="llm", duration_ms=2000, usage=NS(output=0))],
+    )
+    line = render_done_line(
+        AgentDoneEvent(result=result), DARK, ended_at=datetime.datetime(2026, 9, 7, 14, 32)
+    )
+    assert "~50.0 tok/s" in _render(line)
