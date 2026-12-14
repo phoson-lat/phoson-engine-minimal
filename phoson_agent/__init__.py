@@ -55,6 +55,7 @@ from .middleware import (
     AgentMiddleware,
     RetryMiddleware,
     DoomLoopMiddleware,
+    BudgetNoticeMiddleware,
     EnvironmentalContextMiddleware,
 )
 from .permissions import PermissionPolicy, ToolBlockedError, PermissionMiddleware
@@ -94,6 +95,7 @@ __all__ = [
     "AgentContext",
     "AgentMiddleware",
     "RetryMiddleware",
+    "BudgetNoticeMiddleware",
     "DoomLoopMiddleware",
     "EnvironmentalContextMiddleware",
     "Plugin",

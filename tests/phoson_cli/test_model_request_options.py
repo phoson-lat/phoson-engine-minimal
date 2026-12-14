@@ -79,3 +79,16 @@ def test_negative_max_output_tokens_is_rejected(
     monkeypatch.setenv("PHOSON_MAX_OUTPUT_TOKENS", "-1")
     with pytest.raises(PhosonConfigError, match="max_output_tokens"):
         load_config()
+
+
+def test_autonomous_prompt_adds_finish_checklist(tmp_path):
+    from phoson_cli.session_utils import build_system_prompt
+
+    base = build_system_prompt(["bash"], project=tmp_path, env_block="")
+    auto = build_system_prompt(
+        ["bash"], project=tmp_path, env_block="", autonomous=True
+    )
+    assert "# Working autonomously" not in base
+    assert auto.startswith(base)
+    assert "# Working autonomously" in auto
+    assert "symlinks" in auto

@@ -1114,6 +1114,9 @@ async def _run_oneshot(
             subagent_model=config.subagent_model or config.model,
             workspace=str(Path.cwd()),
             extra_middlewares=[trace_middleware] if trace_middleware else [],
+            # One-shot ends hard at max_iterations or the wall-clock budget:
+            # warn the model in time to finish and answer.
+            budget_notice=True,
             engine_factory=AgentEngine,
         )
         engine = runtime.engine
@@ -1159,6 +1162,7 @@ async def _run_oneshot(
                     system=build_system_prompt(
                         engine_prompt_tools(engine),
                         project=Path.cwd(),
+                        autonomous=True,
                     ),
                     # One-shot keeps no session, but its tool loop still
                     # resends a growing history: a per-run id gives providers

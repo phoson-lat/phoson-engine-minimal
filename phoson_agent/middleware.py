@@ -279,6 +279,106 @@ class DoomLoopMiddleware(AgentMiddleware):
         return json.dumps(normalized, sort_keys=True)
 
 
+# ── Budget notice (one-shot runs) ────────────────────────────────────────
+
+#: Fractions of the step or time budget at which the model is told to wrap up.
+BUDGET_NOTICE_THRESHOLDS: tuple[float, ...] = (0.75, 0.9)
+
+
+class BudgetNoticeMiddleware(AgentMiddleware):
+    """Tell the model when a run nears its step or wall-clock limit.
+
+    A run that hits ``max_iterations`` or the wall-clock budget ends with no
+    final answer, often in the middle of an edit. This middleware appends a
+    short ``[budget]`` note to the result of the first tool call made after
+    each threshold in :data:`BUDGET_NOTICE_THRESHOLDS` is crossed, so the
+    model can finish, verify and answer in time.
+
+    The note rides on a tool result, which is new text at the end of the
+    history: earlier messages are never rewritten, so the provider's prompt
+    cache keeps its prefix. Each threshold fires at most once per run, and
+    one note covers every threshold crossed so far. Steps are LLM calls,
+    counted in :meth:`on_before_llm`; the clock starts at
+    :class:`~phoson_agent.models.AgentStartEvent`. A ``run_budget_seconds``
+    of None or ``<= 0`` disables the time check.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_iterations: int,
+        run_budget_seconds: float | None = None,
+        thresholds: tuple[float, ...] = BUDGET_NOTICE_THRESHOLDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_iterations <= 0:
+            raise ValueError(f"max_iterations must be > 0, got {max_iterations}")
+        if not thresholds or any(not 0 < t < 1 for t in thresholds):
+            raise ValueError(f"thresholds must be in (0, 1), got {thresholds!r}")
+        self._max_iterations = max_iterations
+        has_budget = bool(run_budget_seconds) and run_budget_seconds > 0
+        self._budget = run_budget_seconds if has_budget else None
+        self._thresholds = tuple(sorted(thresholds))
+        self._clock = clock
+        self._step = 0
+        self._start: float | None = None
+        self._fired = 0  # thresholds already announced
+
+    async def on_agent_event(self, event: AgentEvent) -> None:
+        if isinstance(event, AgentStartEvent):
+            self._step = 0
+            self._start = self._clock()
+            self._fired = 0
+
+    async def on_before_llm(
+        self,
+        messages: list[Message],
+        config: ModelConfig,
+    ) -> list[Message]:
+        if self._start is None:
+            self._start = self._clock()
+        self._step += 1
+        return messages
+
+    def _used(self) -> float:
+        """The larger of the step and time fractions used so far."""
+        used = self._step / self._max_iterations
+        if self._budget is not None and self._start is not None:
+            used = max(used, (self._clock() - self._start) / self._budget)
+        return used
+
+    async def on_after_tool(
+        self,
+        call: ToolCallEvent,
+        result: str,
+        error: bool,
+    ) -> str:
+        used = self._used()
+        crossed = sum(1 for t in self._thresholds if used >= t)
+        if crossed <= self._fired:
+            return result
+        self._fired = crossed
+        return result + "\n\n" + self._notice()
+
+    def _notice(self) -> str:
+        parts = [f"step {self._step} of {self._max_iterations}"]
+        if self._budget is not None and self._start is not None:
+            elapsed = self._clock() - self._start
+            parts.append(f"{elapsed / 60:.0f} of {self._budget / 60:.0f} minutes used")
+        last = self._fired == len(self._thresholds)
+        action = (
+            "You are almost out: stop exploring, make sure the deliverables "
+            "are in place, and give your final answer now."
+            if last
+            else "Start wrapping up: finish the essential work, check it "
+            "against the task, and leave room for a final answer."
+        )
+        return (
+            f"[budget] This run is limited ({', '.join(parts)}); at the limit "
+            f"it stops with no final answer. {action}"
+        )
+
+
 # ── Environmental context (#143) ─────────────────────────────────────────
 
 #: Prefix of legacy environmental-context request artifacts (``role="user"``
