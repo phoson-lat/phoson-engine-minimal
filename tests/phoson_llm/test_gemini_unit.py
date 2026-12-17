@@ -408,3 +408,76 @@ async def test_gemini_emits_error_event_on_exception():
     assert isinstance(events[-1], ErrorEvent)
     assert "boom" in events[-1].message
     assert events[-1].code == "provider_error"
+
+
+# ─── Tool schemas: only the subset Gemini accepts is sent ────────────────────
+
+
+def _declared(parameters: dict):
+    from phoson_llm.schemas import ToolDefinition
+    from phoson_llm.chats.gemini import _convert_tools
+
+    tool = ToolDefinition(name="t", description="d", parameters=parameters)
+    (declaration,) = _convert_tools([tool])[0].function_declarations
+    return declaration.parameters
+
+
+def test_unsupported_schema_keywords_are_dropped() -> None:
+    """``additionalProperties`` reached the API as ``additional_properties`` and
+    produced ``400 Invalid JSON payload``; ``$schema``/``exclusiveMinimum``
+    failed local validation."""
+    params = _declared(
+        {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "n": {"type": "integer", "exclusiveMinimum": 0, "minimum": 1},
+            },
+        }
+    )
+    dumped = params.model_dump(exclude_none=True)
+    assert "additional_properties" not in dumped
+    assert dumped["properties"]["n"]["minimum"] == 1  # supported keys survive
+
+
+def test_refs_const_and_nullable_types_are_normalised() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/X"},
+                "b": {"const": "fixed"},
+                "c": {"type": ["string", "null"]},
+                "d": {"oneOf": [{"type": "integer"}, {"type": "null"}]},
+            },
+            "required": ["a", "ghost"],
+            "$defs": {"X": {"type": "string", "description": "x"}},
+        }
+    )
+    props = params.properties
+    assert props["a"].type == "STRING" and props["a"].description == "x"
+    assert props["b"].enum == ["fixed"]
+    assert props["c"].type == "STRING" and props["c"].nullable is True
+    assert props["d"].type == "INTEGER" and props["d"].nullable is True
+    assert params.required == ["a"]  # unknown property filtered out
+
+
+def test_cyclic_ref_does_not_recurse_forever() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {"node": {"$ref": "#/$defs/Node"}},
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"next": {"$ref": "#/$defs/Node"}},
+                }
+            },
+        }
+    )
+    assert params.properties["node"].type == "OBJECT"
+
+
+def test_parameterless_tool_has_no_parameters_schema() -> None:
+    assert _declared({"type": "object", "properties": {}}) is None

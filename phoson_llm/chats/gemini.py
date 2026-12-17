@@ -174,19 +174,144 @@ def _convert_block(types: Any, block: Any, tool_name_by_id: dict[str, str]) -> A
     return types.Part.from_text(text=f"[Unsupported block: {type(block).__name__}]")
 
 
+#: JSON-Schema keywords the Gemini API's ``Schema`` message knows. Anything
+#: else (``additionalProperties``, ``$schema``, ``$defs``, ``const``,
+#: ``exclusiveMinimum``, …) is rejected: the SDK either fails to validate it
+#: locally or sends it and the API answers ``400 Invalid JSON payload``.
+_GEMINI_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "enum",
+        "maxItems",
+        "minItems",
+        "properties",
+        "required",
+        "minProperties",
+        "maxProperties",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "example",
+        "anyOf",
+        "propertyOrdering",
+        "default",
+        "items",
+    }
+)
+_MAX_SCHEMA_DEPTH = 32
+
+
+def _ref_target(ref: object, root: dict[str, Any]) -> Any:
+    """Resolve a local ``#/a/b`` JSON pointer inside *root* (else ``None``)."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node: Any = root
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _gemini_schema(node: Any, root: dict[str, Any], depth: int = 0) -> Any:
+    """Reduce a JSON Schema to the subset the Gemini API accepts.
+
+    Inlines local ``$ref``s, merges ``allOf``, maps ``oneOf`` to ``anyOf``,
+    ``const`` to a one-value ``enum`` and ``type: [..., "null"]`` to
+    ``nullable``, and drops every keyword Gemini does not define.
+    """
+    if not isinstance(node, dict):
+        return node
+    if depth > _MAX_SCHEMA_DEPTH:  # cyclic $ref: stop with a permissive object
+        return {"type": "object"}
+
+    schema = dict(node)
+    if "$ref" in schema:
+        target = _ref_target(schema.pop("$ref"), root)
+        if isinstance(target, dict):
+            schema = {**target, **schema}
+    for sub in schema.pop("allOf", None) or []:
+        if isinstance(sub, dict):
+            resolved = _ref_target(sub["$ref"], root) if "$ref" in sub else sub
+            if isinstance(resolved, dict):
+                schema = {**resolved, **schema}
+    if "oneOf" in schema and "anyOf" not in schema:
+        schema["anyOf"] = schema.pop("oneOf")
+    if "const" in schema and "enum" not in schema:
+        schema["enum"] = [schema["const"]]
+
+    nullable = bool(schema.get("nullable"))
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        kinds = [k for k in kind if k != "null"]
+        nullable = nullable or len(kinds) != len(kind)
+        if len(kinds) == 1:
+            schema["type"] = kinds[0]
+        else:
+            schema.pop("type")
+            if kinds:
+                schema["anyOf"] = [{"type": k} for k in kinds]
+    if isinstance(schema.get("anyOf"), list):
+        branches = []
+        for branch in schema["anyOf"]:
+            if isinstance(branch, dict) and branch.get("type") == "null":
+                nullable = True
+            else:
+                branches.append(_gemini_schema(branch, root, depth + 1))
+        if len(branches) == 1:  # ``X | None`` → X, nullable
+            schema.pop("anyOf")
+            schema = {**branches[0], **schema}
+        else:
+            schema["anyOf"] = branches
+    if nullable:
+        schema["nullable"] = True
+
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _GEMINI_SCHEMA_KEYS or key == "anyOf" and not value:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            value = {
+                name: _gemini_schema(sub, root, depth + 1)
+                for name, sub in value.items()
+            }
+        elif key == "items":
+            value = _gemini_schema(value, root, depth + 1)
+        elif key == "enum" and isinstance(value, list):
+            value = [str(v) for v in value]  # Gemini enums are string-valued
+        out[key] = value
+    if isinstance(out.get("required"), list) and isinstance(
+        out.get("properties"), dict
+    ):
+        out["required"] = [r for r in out["required"] if r in out["properties"]]
+    return out
+
+
 def _convert_tools(tools: list[ToolDefinition]) -> "list[types.Tool]":
     """Converts Phoson tools to Gemini Tool objects."""
     from google.genai import types
 
     declarations = []
     for t in tools:
+        parameters = _gemini_schema(t.parameters, t.parameters or {})
+        # A parameterless tool has no ``parameters``: an empty OBJECT schema is
+        # rejected by some Gemini models.
+        if isinstance(parameters, dict) and not parameters.get("properties"):
+            parameters = None
         declarations.append(
             types.FunctionDeclaration(
                 name=t.name,
                 description=t.description,
                 # google-genai accepts a plain JSON-schema dict and validates
                 # it into a Schema model at runtime.
-                parameters=t.parameters,  # pyright: ignore[reportArgumentType]
+                parameters=parameters,  # pyright: ignore[reportArgumentType]
             )
         )
     return [types.Tool(function_declarations=declarations)]
