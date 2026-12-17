@@ -649,5 +649,17 @@ def test_host_zone_honours_tz_over_etc_localtime(monkeypatch) -> None:
 def test_host_zone_empty_tz_means_utc(monkeypatch) -> None:
     from phoson_plugin_monitor.kinds import _host_zone
 
+    # The host's /etc/localtime is New York: an empty TZ must still win.
+    real = __import__("os").path.realpath
+    monkeypatch.setattr(
+        "os.path.realpath",
+        lambda path, *a, **k: (
+            "/usr/share/zoneinfo/America/New_York"
+            if path == "/etc/localtime"
+            else real(path, *a, **k)
+        ),
+    )
     monkeypatch.setenv("TZ", "")
     assert getattr(_host_zone(), "key", None) == "UTC"
+    monkeypatch.delenv("TZ")  # unset: now /etc/localtime applies
+    assert getattr(_host_zone(), "key", None) == "America/New_York"
