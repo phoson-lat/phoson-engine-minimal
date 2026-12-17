@@ -380,20 +380,28 @@ class CronKind:
 
 
 def _host_zone() -> tzinfo | None:
-    """The host's IANA zone (from ``TZ`` or ``/etc/localtime``), if resolvable."""
-    candidates = [os.environ.get("TZ", "").lstrip(":")]
+    """The host's IANA zone, if resolvable (``None``: naive local time).
+
+    ``TZ`` wins when set, as it does for the process's own local time: an IANA
+    name or a path into a zoneinfo directory (``:/usr/share/zoneinfo/X``).
+    A ``TZ`` we cannot map to an IANA zone yields ``None`` rather than falling
+    back to ``/etc/localtime``, which ``TZ`` overrides.
+    """
+    tz_env = os.environ.get("TZ")
+    if tz_env:
+        name = tz_env.lstrip(":")
+        if "zoneinfo/" in name:
+            name = name.split("zoneinfo/", 1)[1]
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return None
     try:
         target = os.path.realpath("/etc/localtime")
         if "zoneinfo/" in target:
-            candidates.append(target.split("zoneinfo/", 1)[1])
-    except OSError:
+            return ZoneInfo(target.split("zoneinfo/", 1)[1])
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         pass
-    for name in candidates:
-        if name:
-            try:
-                return ZoneInfo(name)
-            except (ZoneInfoNotFoundError, ValueError, OSError):
-                continue
     return None
 
 

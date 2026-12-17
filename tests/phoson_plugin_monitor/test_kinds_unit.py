@@ -632,3 +632,15 @@ async def test_cron_without_timezone_uses_the_hosts_dst_aware_zone(
     )
     await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda tz: now[0])
     assert slept == [30.0]
+
+
+def test_host_zone_honours_tz_over_etc_localtime(monkeypatch) -> None:
+    from phoson_plugin_monitor.kinds import _host_zone
+
+    monkeypatch.setenv("TZ", ":/usr/share/zoneinfo/America/New_York")
+    assert getattr(_host_zone(), "key", None) == "America/New_York"
+    monkeypatch.setenv("TZ", "America/Mexico_City")
+    assert getattr(_host_zone(), "key", None) == "America/Mexico_City"
+    # explicit but unresolvable TZ: process-local time, not /etc/localtime
+    monkeypatch.setenv("TZ", "Not/AZone")
+    assert _host_zone() is None

@@ -603,3 +603,49 @@ async def test_final_rejection_still_accounts_reviewer_spend(tmp_path) -> None:
     assert goal.status == "paused" and abs(goal.spent_usd - 2.0) < 1e-9
     mgr.resume(goal.id, SESSION)  # re-anchoring must not lose it
     assert abs(goal.spent_usd - 2.0) < 1e-9
+
+
+def test_recovery_defers_to_a_record_another_window_changed(tmp_path) -> None:
+    window1, _ = make(tmp_path)
+    goal = window1.create("g", SESSION)
+    drain(window1)
+    window2, _ = make(tmp_path)  # loads it looking interrupted
+    window1.pause(goal.id)  # the owner pauses it first
+    assert window2.pending_wakes(SESSION) == []  # no recovery over the pause
+    assert window2.get(goal.id).status == "paused"
+    fresh, _ = make(tmp_path)
+    assert fresh.get(goal.id).status == "paused"
+
+
+@pytest.mark.asyncio
+async def test_goal_under_review_is_not_recovered_by_an_unrelated_save(
+    tmp_path,
+) -> None:
+    gate = asyncio.Event()
+
+    async def reviewer(_prompt: str) -> str:
+        await gate.wait()
+        return "VERDICT: APPROVED"
+
+    mgr, _ = make(tmp_path, reviewer=reviewer)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)  # review starts
+    other = mgr.create("h", "sess-2")  # saves; G is unchanged but "reviewing"
+    assert mgr.pending_wakes(SESSION) == []
+    assert goal.phase == "reviewing"
+    mgr.stop(other.id)  # another save, same expectation
+    assert mgr.pending_wakes(SESSION) == []
+    gate.set()
+    await asyncio.gather(*mgr._reviews)
+    assert goal.status == "achieved"
+
+
+def test_drain_skips_a_goal_another_window_just_stopped(tmp_path) -> None:
+    window1, _ = make(tmp_path)
+    goal = window1.create("g", SESSION)
+    window2, _ = make(tmp_path)  # sees the pending first prompt
+    window1.stop(goal.id)
+    assert window2.get(goal.id).wake_text  # stale copy still has the wake
+    assert drain(window2) == []  # the stopped record wins: no extra turn
+    assert window2.get(goal.id).status == "stopped"

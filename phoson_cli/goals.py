@@ -203,6 +203,8 @@ class GoalManager:
         self._reviews: set[asyncio.Task] = set()
         self._synced: dict[str, dict[str, Any]] = {}
         self._needs_recovery: set[str] = set()
+        #: Goals whose turn or review this manager is running right now.
+        self._live: set[str] = set()
         self._load()
 
     # ── persistence ───────────────────────────────────────────────────────
@@ -268,28 +270,31 @@ class GoalManager:
         """
         if not self._needs_recovery:
             return
-        # Look at what is on disk *now*: the copy loaded at startup may be
-        # stale (another window can have finished or advanced the goal).
-        disk = self._read_disk()
-        recovered = False
-        for gid in list(self._needs_recovery):
-            goal = self._goals.get(gid)
-            if goal is None or not (
-                session_id is None or goal.session_id == session_id
-            ):
-                if goal is None:
-                    self._needs_recovery.discard(gid)
-                continue
-            fresh = self._from_dict(disk[gid]) if gid in disk else None
-            if fresh is not None and asdict(fresh) != self._synced.get(gid):
-                goal.__dict__.update(fresh.__dict__)
-                self._synced[gid] = asdict(goal)
-            self._needs_recovery.discard(gid)
-            if self._interrupted(goal):
-                self._recover(goal)
-                recovered = True
-        if recovered:
-            self._save()
+        wanted = [
+            gid
+            for gid in list(self._needs_recovery)
+            if (goal := self._goals.get(gid)) is not None
+            and (session_id is None or goal.session_id == session_id)
+        ]
+        if not wanted:
+            return
+
+        def recover(disk: dict[str, dict[str, Any]]) -> None:
+            # Runs under the file lock, on the record as it is *now*.
+            for gid in wanted:
+                goal = self._goals[gid]
+                self._needs_recovery.discard(gid)
+                item = disk.get(gid)
+                fresh = self._from_dict(item) if item is not None else None
+                if fresh is not None and asdict(fresh) != self._synced.get(gid):
+                    # Another window moved this goal on since we loaded it:
+                    # take its state and leave the recovery to whoever owns it.
+                    goal.__dict__.update(fresh.__dict__)
+                    self._synced[gid] = asdict(goal)
+                elif gid not in self._live and self._interrupted(goal):
+                    self._recover(goal)
+
+        self._save(before_write=recover)
 
     @contextlib.contextmanager
     def _file_lock(self) -> Iterator[None]:
@@ -318,7 +323,9 @@ class GoalManager:
         finally:
             os.close(fd)
 
-    def _save(self) -> None:
+    def _save(
+        self, before_write: Callable[[dict[str, dict[str, Any]]], None] | None = None
+    ) -> None:
         """Write this manager's changes, merged with what other windows saved.
 
         Every controller sharing ``sessions_dir`` shares one file, so a save
@@ -337,6 +344,8 @@ class GoalManager:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._file_lock():
                 disk = self._read_disk()
+                if before_write is not None:
+                    before_write(disk)
                 changed: set[str] = set()
                 for gid, goal in self._goals.items():
                     current = asdict(goal)
@@ -373,7 +382,8 @@ class GoalManager:
                 self._goals[gid] = fresh
             else:
                 local.__dict__.update(fresh.__dict__)
-            if self._interrupted(self._goals[gid]):
+            # Only work nobody here is still running can be "interrupted".
+            if gid not in self._live and self._interrupted(self._goals[gid]):
                 self._needs_recovery.add(gid)
         for gid, goal in self._goals.items():
             self._synced[gid] = asdict(goal)
@@ -457,6 +467,7 @@ class GoalManager:
         return goal
 
     def _finish(self, goal: Goal, status: str, note: str = "") -> None:
+        self._live.discard(goal.id)
         goal.review_gen += 1
         goal.status = status
         goal.note = note
@@ -478,6 +489,7 @@ class GoalManager:
         if goal is None or not goal.is_active:
             return goal
         self._account(goal)
+        self._live.discard(goal.id)
         goal.review_gen += 1
         goal.status = "paused"
         goal.note = note
@@ -564,8 +576,18 @@ class GoalManager:
             wakes.append(GoalWake(goal.id, goal.wake_text))
             goal.wake_text = ""
             goal.in_flight = True
+            self._live.add(goal.id)
         if wakes:
             self._save()
+            # The save may have adopted a record another window finished
+            # (stopped, achieved...): do not run a turn for those.
+            wakes = [
+                w
+                for w in wakes
+                if (g := self._goals.get(w.goal_id)) is not None
+                and g.is_active
+                and g.in_flight
+            ]
         return wakes
 
     def render_wake_message(self, events: list[GoalWake]) -> str:
@@ -593,6 +615,7 @@ class GoalManager:
         now = self._now()
         status = getattr(outcome, "status", "")
         goal.in_flight = False
+        self._live.discard(goal.id)
         goal.updated_at = now
 
         if status == "cancelled":
@@ -700,6 +723,7 @@ class GoalManager:
         goal.phase = "reviewing"
         goal.review_gen += 1
         gen = goal.review_gen
+        self._live.add(goal.id)
         goal.wake_text = ""
         self._save()
         what = "completion claimed" if claimed else f"checkpoint at turn {goal.turns}"
@@ -718,6 +742,7 @@ class GoalManager:
             return
         self._reviews.add(task)
         task.add_done_callback(self._reviews.discard)
+        task.add_done_callback(lambda _t, gid=goal.id: self._live.discard(gid))
 
     async def _review(self, goal: Goal, report: str, claimed: bool, gen: int) -> None:
         assert self.reviewer is not None
