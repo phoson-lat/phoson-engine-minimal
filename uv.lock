@@ -1583,6 +1583,7 @@ version = "0.69.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "google-genai" },
     { name = "httpx" },
     { name = "openai" },
     { name = "packaging" },
@@ -1663,6 +1664,7 @@ requires-dist = [
     { name = "asyncpg", marker = "extra == 'memory'", specifier = ">=0.29.0" },
     { name = "asyncssh", marker = "extra == 'ssh'", specifier = ">=2.14.0" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.35.0" },
+    { name = "google-genai", specifier = ">=3.9.0" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "jeepney", marker = "extra == 'computeruse-wayland'", specifier = ">=0.9" },

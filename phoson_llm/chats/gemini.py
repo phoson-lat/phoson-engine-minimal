@@ -2,6 +2,7 @@
 
 import os
 import base64
+import logging
 from typing import TYPE_CHECKING, Any
 from collections.abc import AsyncIterator
 
@@ -40,6 +41,8 @@ from phoson_llm.chats.base import BaseLLMChat
 if TYPE_CHECKING:
     from google import genai
     from google.genai import types
+
+logger = logging.getLogger(__name__)
 
 
 def _convert_messages(messages: list[Message]) -> "list[types.ContentUnion]":
@@ -174,6 +177,220 @@ def _convert_block(types: Any, block: Any, tool_name_by_id: dict[str, str]) -> A
     return types.Part.from_text(text=f"[Unsupported block: {type(block).__name__}]")
 
 
+#: JSON-Schema keywords the Gemini API's ``Schema`` message knows. Anything
+#: else (``additionalProperties``, ``$schema``, ``$defs``, ``const``,
+#: ``exclusiveMinimum``, …) is rejected: the SDK either fails to validate it
+#: locally or sends it and the API answers ``400 Invalid JSON payload``.
+_GEMINI_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "enum",
+        "maxItems",
+        "minItems",
+        "properties",
+        "required",
+        "minProperties",
+        "maxProperties",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "example",
+        "anyOf",
+        "propertyOrdering",
+        "default",
+        "items",
+    }
+)
+#: Upper bound on schema nodes visited per tool. ``$ref`` expansion can grow
+#: exponentially (a definition referenced twice by itself at every level), so
+#: the work is capped; a tool that exceeds it falls back to a shallow schema.
+_MAX_SCHEMA_NODES = 2000
+_SIMPLE_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
+
+
+class _SchemaTooLarge(Exception):
+    """A tool schema expanded past :data:`_MAX_SCHEMA_NODES`."""
+
+
+def _ref_target(ref: object, root: dict[str, Any]) -> Any:
+    """Resolve a local ``#/a/b`` JSON pointer inside *root* (else ``None``)."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node: Any = root
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _merge_schemas(outer: dict[str, Any], inner: dict[str, Any]) -> dict[str, Any]:
+    """``outer`` over ``inner``, but ``properties``/``required`` are combined."""
+    merged = {**inner, **outer}
+    props = {**(inner.get("properties") or {}), **(outer.get("properties") or {})}
+    if props:
+        merged["properties"] = props
+    required = [*(inner.get("required") or []), *(outer.get("required") or [])]
+    if required:
+        merged["required"] = list(dict.fromkeys(required))
+    return merged
+
+
+def _flatten(
+    node: dict[str, Any], root: dict[str, Any], refs: tuple[str, ...], budget: list[int]
+) -> dict[str, Any] | None:
+    """Resolve ``$ref`` chains and ``allOf`` into one schema.
+
+    Returns ``None`` when a reference cycles back onto the current expansion
+    path (recursive types), so the caller can cut the recursion there.
+    """
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise _SchemaTooLarge
+    schema = dict(node)
+    while "$ref" in schema:
+        ref = schema.pop("$ref")
+        if ref in refs:
+            return None
+        refs = (*refs, ref)
+        target = _ref_target(ref, root)
+        if isinstance(target, dict):
+            schema = _merge_schemas(schema, target)
+    for sub in schema.pop("allOf", None) or []:
+        if not isinstance(sub, dict):
+            continue
+        flat = _flatten(sub, root, refs, budget)
+        if flat is None:  # the branch cycles back: the whole node is recursive
+            return None
+        refs = flat.pop("__refs__")  # keep the path the branch walked
+        schema = _merge_schemas(schema, flat)
+    schema["__refs__"] = refs  # carried to the caller; stripped by the allowlist
+    return schema
+
+
+def _gemini_schema(
+    node: Any,
+    root: dict[str, Any],
+    budget: list[int],
+    refs: tuple[str, ...] = (),
+) -> Any:
+    """Reduce a JSON Schema to the subset the Gemini API accepts.
+
+    Inlines local ``$ref``s (cycles are cut, total work is bounded), merges
+    ``allOf``, maps ``oneOf`` to ``anyOf`` and ``["T", "null"]`` to
+    ``nullable``, keeps ``enum`` only for string values (turning a string
+    ``const`` into one) and drops every keyword Gemini does not define.
+    """
+    if not isinstance(node, dict):
+        return node
+    schema = _flatten(node, root, refs, budget)
+    if schema is None:  # recursive type: stop with a permissive object
+        return {"type": "object"}
+    refs = schema.pop("__refs__")
+
+    if "oneOf" in schema and "anyOf" not in schema:
+        schema["anyOf"] = schema.pop("oneOf")
+    if isinstance(schema.get("const"), str) and "enum" not in schema:
+        schema["enum"] = [schema["const"]]
+
+    nullable = bool(schema.get("nullable"))
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        kinds = [k for k in kind if k != "null"]
+        nullable = nullable or len(kinds) != len(kind)
+        if len(kinds) == 1:
+            schema["type"] = kinds[0]
+        else:
+            schema.pop("type")
+            if kinds:
+                schema["anyOf"] = [{"type": k} for k in kinds]
+    if isinstance(schema.get("anyOf"), list):
+        branches = []
+        for branch in schema["anyOf"]:
+            if isinstance(branch, dict) and branch.get("type") == "null":
+                nullable = True
+            else:
+                branches.append(_gemini_schema(branch, root, budget, refs))
+        if len(branches) == 1:  # ``X | None`` → X, nullable
+            schema.pop("anyOf")
+            schema = _merge_schemas(schema, branches[0])
+        else:
+            schema["anyOf"] = branches
+    if nullable:
+        schema["nullable"] = True
+
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _GEMINI_SCHEMA_KEYS or key == "anyOf" and not value:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            value = {
+                name: _gemini_schema(sub, root, budget, refs)
+                for name, sub in value.items()
+            }
+        elif key == "items":
+            value = _gemini_schema(value, root, budget, refs)
+        elif key == "enum" and not (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        ):
+            continue  # Gemini enums are string-valued: not representable
+        out[key] = value
+    if isinstance(out.get("required"), list) and isinstance(
+        out.get("properties"), dict
+    ):
+        out["required"] = [r for r in out["required"] if r in out["properties"]]
+    return out
+
+
+def _shallow_schema(parameters: dict[str, Any]) -> dict[str, Any] | None:
+    """Fallback for a schema too large to expand: top-level arguments only."""
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or not props:
+        return None
+    shallow: dict[str, Any] = {}
+    for name, sub in props.items():
+        entry: dict[str, Any] = {}
+        if isinstance(sub, dict):
+            if sub.get("type") in _SIMPLE_TYPES:
+                entry["type"] = sub["type"]
+            if isinstance(sub.get("description"), str):
+                entry["description"] = sub["description"]
+        shallow[name] = entry or {"type": "string"}
+    out: dict[str, Any] = {"type": "object", "properties": shallow}
+    required = [r for r in parameters.get("required") or [] if r in shallow]
+    if required:
+        out["required"] = required
+    return out
+
+
+def _tool_parameters(tool: ToolDefinition) -> dict[str, Any] | None:
+    """The Gemini-compatible ``parameters`` schema of *tool* (``None``: none)."""
+    raw = tool.parameters or {}
+    try:
+        parameters = _gemini_schema(raw, raw, [_MAX_SCHEMA_NODES])
+    except (_SchemaTooLarge, RecursionError):  # too many nodes, or too deep
+        logger.warning(
+            "Tool %r has a schema too large to expand for Gemini; "
+            "sending its top-level arguments only.",
+            tool.name,
+        )
+        return _shallow_schema(raw)
+    # Genuinely parameterless: no properties and no alternatives that carry
+    # them. (An empty OBJECT schema is rejected by some Gemini models.)
+    if not isinstance(parameters, dict) or not (
+        parameters.get("properties") or parameters.get("anyOf")
+    ):
+        return None
+    return parameters
+
+
 def _convert_tools(tools: list[ToolDefinition]) -> "list[types.Tool]":
     """Converts Phoson tools to Gemini Tool objects."""
     from google.genai import types
@@ -186,7 +403,7 @@ def _convert_tools(tools: list[ToolDefinition]) -> "list[types.Tool]":
                 description=t.description,
                 # google-genai accepts a plain JSON-schema dict and validates
                 # it into a Schema model at runtime.
-                parameters=t.parameters,  # pyright: ignore[reportArgumentType]
+                parameters=_tool_parameters(t),  # pyright: ignore[reportArgumentType]
             )
         )
     return [types.Tool(function_declarations=declarations)]
