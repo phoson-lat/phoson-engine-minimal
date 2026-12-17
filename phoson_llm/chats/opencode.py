@@ -51,6 +51,10 @@ CATALOG_RETRY_S = 600
 _CATALOG_TIMEOUT_S = 5.0
 
 
+def _mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def _num(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -70,12 +74,14 @@ def parse_catalog(payload: object) -> dict[str, PriceEntry]:
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
-        text = (item.get("cost") or {}).get("text") or {}
-        inp, out = text.get("input") or {}, text.get("output") or {}
+        # Optional pricing metadata must never break chat: tolerate any
+        # non-object nesting by treating it as "no price".
+        text = _mapping(_mapping(item.get("cost")).get("text"))
+        inp, out = _mapping(text.get("input")), _mapping(text.get("output"))
         base_in, base_out = _num(inp.get("price")), _num(out.get("price"))
         if base_in is None or base_out is None:
             continue
-        cache = inp.get("cache") or {}
+        cache = _mapping(inp.get("cache"))
         prices[item["id"].strip().lower()] = PriceEntry(
             input=base_in,
             output=base_out,
@@ -93,6 +99,11 @@ class _Catalog:
         self.fetched_at = 0.0
         self.failed_at = 0.0
         self.lock = asyncio.Lock()
+
+    def _expire(self, now: float) -> None:
+        """Drop prices past their TTL so a dead catalog reads as unknown."""
+        if self.prices and now - self.fetched_at >= CATALOG_TTL_S:
+            self.prices = {}
 
     def fresh(self, now: float) -> bool:
         if self.prices and now - self.fetched_at < CATALOG_TTL_S:
@@ -114,11 +125,13 @@ class _Catalog:
             except (httpx.HTTPError, ValueError) as exc:
                 logger.debug("OpenCode price catalog unavailable: %s", exc)
                 self.failed_at = now
+                self._expire(now)
                 return
             if prices:
                 self.prices, self.fetched_at, self.failed_at = prices, now, 0.0
             else:
                 self.failed_at = now
+                self._expire(now)
 
 
 _CATALOGS: dict[str, _Catalog] = {}

@@ -130,7 +130,7 @@ async def test_model_listing_keeps_chat_completions_models_only(
     models = await list_available_models(config)
 
     assert seen["url"] == "https://opencode.ai/zen/v1/models"
-    assert seen["headers"] == {"Authorization": "Bearer k"}
+    assert seen["headers"] is None  # public catalog: the key is never sent
     assert [m.id for m in models][0] == "glm-5.3"  # current model first
     assert sorted(m.id for m in models) == ["glm-5.3", "kimi-k3"]
     assert {m.id: m.context_length for m in models}["kimi-k3"] == 1_048_576
@@ -266,3 +266,78 @@ async def test_catalog_fetch_is_keyless_and_failure_leaves_cost_unknown(
     await catalog.refresh("https://x/models")  # inside the retry window: no refetch
     assert len(calls) == 1 and "headers" not in calls[0]
     assert catalog.prices == {}
+
+
+def test_parse_catalog_skips_malformed_rows() -> None:
+    from phoson_llm.chats.opencode import parse_catalog
+
+    payload = {
+        "data": [
+            {"id": "a", "cost": 3},
+            {"id": "b", "cost": {"text": 1}},
+            {"id": "c", "cost": {"text": {"input": 3, "output": {"price": 1}}}},
+            {
+                "id": "d",
+                "cost": {
+                    "text": {
+                        "input": {"price": 1, "cache": "x"},
+                        "output": {"price": 2},
+                    }
+                },
+            },
+            "junk",
+        ]
+    }
+    assert set(parse_catalog(payload)) == {"d"}
+
+
+@pytest.mark.asyncio
+async def test_expired_prices_become_unknown_when_refresh_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from phoson_llm.chats import opencode
+
+    class Client:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, **kw):
+            raise opencode.httpx.ConnectError("down")
+
+    monkeypatch.setattr(opencode.httpx, "AsyncClient", Client)
+    catalog = opencode._Catalog()
+    catalog.prices = opencode.parse_catalog(_CATALOG_PAYLOAD)
+    catalog.fetched_at = opencode.time.monotonic() - opencode.CATALOG_TTL_S - 1
+    await catalog.refresh("https://x/models")
+    assert catalog.prices == {}
+
+
+@pytest.mark.asyncio
+async def test_listing_honours_models_json_base_url_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from phoson_cli.model_selector import list_available_models
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        "phoson_cli.model_selector.httpx.AsyncClient",
+        lambda timeout: _fake_client({"data": []}, seen),
+    )
+    monkeypatch.setattr(
+        "phoson_cli.model_selector._models_provider_base_url",
+        lambda config, provider: OPENCODE_GO_BASE_URL,
+    )
+    config = SimpleNamespace(
+        provider="opencode",
+        model="m",
+        opencode_api_key="k",
+        opencode_base_url="https://other/v1",
+    )
+    await list_available_models(config)
+    assert seen["url"] == "https://opencode.ai/zen/go/v1/models"

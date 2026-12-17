@@ -779,22 +779,24 @@ def _opencode_window(limit: object) -> int | None:
 async def _list_opencode_models(config: PhosonConfig) -> list[ModelOption]:
     """OpenCode Zen/Go catalog, limited to what the adapter can serve.
 
-    ``/models`` is public, but each entry names the wire protocol it is served
-    on (``api``); only ``chat-completions`` models work through the adapter, so
-    Messages/Responses/Gemini/embedding/image/... entries are left out.
+    ``/models`` is public (queried without the key), and each entry names the
+    wire protocol it is served on (``api``); only ``chat-completions`` models
+    work through the adapter, so Messages/Responses/Gemini/embedding/image/...
+    entries are left out.
     """
     from phoson_llm.chats.opencode import OPENCODE_BASE_URL
 
-    base_url = (getattr(config, "opencode_base_url", None) or OPENCODE_BASE_URL).rstrip(
-        "/"
-    )
-    headers: dict[str, str] = {}
-    api_key = getattr(config, "opencode_api_key", None)
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    # Same precedence as chat (models.json override, then config/env, then Zen).
+    base_url = (
+        _models_provider_base_url(config, "opencode")
+        or getattr(config, "opencode_base_url", None)
+        or OPENCODE_BASE_URL
+    ).rstrip("/")
     try:
+        # The catalog is public: the key is deliberately not sent, so browsing
+        # models never discloses it (and a stale key cannot break the listing).
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(f"{base_url}/models", headers=headers or None)
+            response = await client.get(f"{base_url}/models", headers=None)
             response.raise_for_status()
             data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
