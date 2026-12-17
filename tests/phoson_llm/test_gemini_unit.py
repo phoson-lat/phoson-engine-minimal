@@ -629,3 +629,35 @@ def test_exponential_expansion_is_bounded_and_falls_back_to_top_level(
     assert params.properties["root"].description == "deep"
     assert params.properties["n"].type == "INTEGER"
     assert params.required == ["root"]
+
+
+def test_cycle_through_allof_is_cut() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {"tree": {"allOf": [{"$ref": "#/$defs/Node"}]}},
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"child": {"allOf": [{"$ref": "#/$defs/Node"}]}},
+                }
+            },
+        }
+    )
+    assert params.properties["tree"].properties["child"].type == "OBJECT"
+
+
+def test_very_deep_schema_falls_back_instead_of_overflowing_the_stack(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    deep: dict = {"type": "string"}
+    for _ in range(1500):
+        deep = {"type": "object", "properties": {"n": deep}}
+    schema = {
+        "type": "object",
+        "properties": {"root": {**deep, "description": "deep"}},
+    }
+    with caplog.at_level("WARNING"):
+        params = _declared(schema)
+    assert "too large" in caplog.text
+    assert params.properties["root"].description == "deep"

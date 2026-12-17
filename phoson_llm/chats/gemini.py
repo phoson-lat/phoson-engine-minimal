@@ -267,8 +267,10 @@ def _flatten(
         if not isinstance(sub, dict):
             continue
         flat = _flatten(sub, root, refs, budget)
-        if flat is not None:
-            schema = _merge_schemas(schema, flat)
+        if flat is None:  # the branch cycles back: the whole node is recursive
+            return None
+        refs = flat.pop("__refs__")  # keep the path the branch walked
+        schema = _merge_schemas(schema, flat)
     schema["__refs__"] = refs  # carried to the caller; stripped by the allowlist
     return schema
 
@@ -373,7 +375,7 @@ def _tool_parameters(tool: ToolDefinition) -> dict[str, Any] | None:
     raw = tool.parameters or {}
     try:
         parameters = _gemini_schema(raw, raw, [_MAX_SCHEMA_NODES])
-    except _SchemaTooLarge:
+    except (_SchemaTooLarge, RecursionError):  # too many nodes, or too deep
         logger.warning(
             "Tool %r has a schema too large to expand for Gemini; "
             "sending its top-level arguments only.",
