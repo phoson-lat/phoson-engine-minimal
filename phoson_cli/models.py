@@ -6,7 +6,9 @@ two sections:
 - ``models``:    user-defined model overrides. Keys are bare model ids
   (as used in ``provider/model`` strings, e.g. ``"qwen3.8-27b"``).
   Supported fields: ``context_window`` (int), ``label`` (str),
-  ``description`` (str). User values always win over fetched data.
+  ``description`` (str), ``modalities`` (list of ``image``/``audio``/
+  ``video``/``file``: what the model reads beyond text). User values always
+  win over fetched data.
 - ``providers``: non-sensitive provider settings, e.g.
   ``{"openrouter": {"default_model": "qwen3.8-27b"}}`` and
   ``"base_url"`` overrides for OpenAI-compatible endpoints
@@ -220,6 +222,21 @@ def user_model_overrides(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for key, value in raw.items():
         if isinstance(value, dict):
             out[str(key)] = value
+    return out
+
+
+def user_modalities(data: dict[str, Any]) -> dict[str, list[str]]:
+    """Input modalities the user declared per model (``modalities`` field).
+
+    ``{"qwen3:8b": {"modalities": ["text"]}}`` marks a model as text-only;
+    ``["image"]`` adds vision. Anything that is not a list of strings is
+    ignored, and ``text`` is implied.
+    """
+    out: dict[str, list[str]] = {}
+    for key, entry in user_model_overrides(data).items():
+        value = entry.get("modalities")
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            out[key] = list(value)
     return out
 
 

@@ -260,7 +260,7 @@ async def test_queued_refreshes_respect_the_failure_backoff(monkeypatch) -> None
     assert calls == 1
 
 
-def test_accepts_modality_is_only_known_where_the_registry_is_enforced() -> None:
+def test_accepts_modality_follows_the_registry_for_every_provider() -> None:
     from phoson_llm.capabilities import accepts_modality
 
     set_capabilities("openrouter", "g/m", ["image"])
@@ -268,6 +268,158 @@ def test_accepts_modality_is_only_known_where_the_registry_is_enforced() -> None
     assert accepts_modality("openrouter", "g/m", "image") is True
     assert accepts_modality("openrouter", "g/m", "audio") is False
     assert accepts_modality("openrouter", "g/unlisted", "audio") is None
-    assert accepts_modality("gemini", "g/m", "image") is None
-    assert accepts_modality("gemini", "g/m", "file") is True
+    assert accepts_modality("gemini", "g/m", "image") is False
+    assert accepts_modality("gemini", "g/other", "image") is None
     assert accepts_modality("openrouter", "g/m", "text") is True
+    # OpenRouter parses files itself; a declared model elsewhere does not
+    assert accepts_modality("openrouter", "g/m", "file") is True
+    assert accepts_modality("gemini", "g/m", "file") is False
+
+
+# ─── gate_messages: what a model that lost a modality is sent ────────────────
+
+
+def _conversation():
+    from phoson_llm.schemas import Message
+
+    return [
+        Message(role="user", content="intro"),
+        Message(
+            role="user",
+            content=[
+                TextBlock("what is this?"),
+                ImageBlock(source="file:///tmp/p/shot.png?token=s"),
+                AudioBlock(source="data:audio/wav;base64," + "A" * 5000),
+            ],
+        ),
+        Message(
+            role="user",
+            content=[
+                DocumentBlock(source="file:///x/notes.txt", media_type="text/plain"),
+                DocumentBlock(source="file:///x/r.pdf", media_type="application/pdf"),
+            ],
+        ),
+    ]
+
+
+def test_gate_replaces_unreadable_media_without_touching_the_history() -> None:
+    from phoson_llm.capabilities import gate_messages
+
+    set_capabilities("ollama", "q/text", [])
+    history = _conversation()
+    gated, omitted = gate_messages(history, "ollama", "q/text")
+
+    assert omitted == {"image": 1, "audio": 1, "file": 1}
+    notes = [b.text for b in gated[1].content if isinstance(b, TextBlock)]
+    assert "what is this?" in notes
+    assert any("image (shot.png) from earlier" in n for n in notes)
+    assert not any("token" in n or "AAAA" in n for n in notes)  # no leaks
+    # the text document is inlined by adapters, so it is not touched
+    assert isinstance(gated[2].content[0], DocumentBlock)
+    assert gated[2].content[1].text.startswith("[file (r.pdf)")
+    # the originals are intact, and untouched messages are the same objects
+    assert isinstance(history[1].content[1], ImageBlock)
+    assert gated[0] is history[0]
+
+
+def test_gate_does_nothing_for_capable_or_unknown_models() -> None:
+    from phoson_llm.capabilities import gate_messages
+
+    set_capabilities("ollama", "q/all", ["image", "audio", "file"])
+    history = _conversation()
+    for model in ("q/all", "q/unlisted"):
+        gated, omitted = gate_messages(history, "ollama", model)
+        assert gated is history and omitted == {}
+
+
+def test_switching_back_restores_the_media() -> None:
+    from phoson_llm.capabilities import gate_messages
+
+    set_capabilities("ollama", "q/text", [])
+    set_capabilities("ollama", "q/vision", ["image", "audio", "file"])
+    history = _conversation()
+    assert gate_messages(history, "ollama", "q/text")[1]
+    assert gate_messages(history, "ollama", "q/vision")[0] is history
+
+
+# ─── ModalityGateMiddleware ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_engine_sends_notes_but_keeps_the_media_in_the_history() -> None:
+    from phoson_agent.agent import AgentEngine
+    from phoson_llm.schemas import (
+        TokenEvent,
+        TokenUsage,
+        UsageEvent,
+        ModelConfig,
+        LLMDoneEvent,
+        LLMStartEvent,
+    )
+    from phoson_llm.chats.base import BaseLLMChat
+    from phoson_agent.middleware import ModalityGateMiddleware
+
+    seen: list[list[Message]] = []
+
+    class Recorder(BaseLLMChat):
+        async def stream(self, messages, config, tools=None):
+            seen.append(list(messages))
+            yield LLMStartEvent(model=config.model, message_count=len(messages))
+            yield TokenEvent(content="ok")
+            yield UsageEvent(
+                model=config.model,
+                usage=TokenUsage(input=1, output=1),
+                cost_usd=0.0,
+                cost_known=False,
+            )
+            yield LLMDoneEvent(content="ok", has_tool_calls=False)
+
+    set_capabilities("ollama", "q/text", [])
+
+    def make_engine() -> AgentEngine:
+        return AgentEngine(
+            chat=Recorder(),
+            tools=[],
+            max_iterations=1,
+            middlewares=[ModalityGateMiddleware(lambda: "ollama")],
+        )
+
+    history = _conversation()
+    result = await make_engine().run(
+        messages=history, config=ModelConfig(model="q/text", max_tokens=8)
+    )
+
+    sent = seen[0][1].content
+    assert all(isinstance(b, TextBlock) for b in sent)  # nothing unreadable left
+    assert any(isinstance(b, ImageBlock) for b in result.history[1].content)
+    # a capable model in the same conversation gets the originals
+    seen.clear()
+    set_capabilities("ollama", "q/vision", ["image", "audio", "file"])
+    await make_engine().run(
+        messages=result.history, config=ModelConfig(model="q/vision", max_tokens=8)
+    )
+    assert any(isinstance(b, ImageBlock) for b in seen[0][1].content)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_provider_callable_never_blocks_the_request() -> None:
+    from phoson_llm.schemas import ModelConfig
+    from phoson_agent.middleware import ModalityGateMiddleware
+
+    def boom() -> str:
+        raise RuntimeError("no config")
+
+    history = _conversation()
+    got: list = []
+
+    async def nxt(messages, config):
+        got.append(messages)
+        return
+        yield  # pragma: no cover
+
+    gate = ModalityGateMiddleware(boom)
+    async for _ in gate.wrap_llm_call(
+        nxt, history, ModelConfig(model="m", max_tokens=1)
+    ):
+        pass
+    assert got[0] is history

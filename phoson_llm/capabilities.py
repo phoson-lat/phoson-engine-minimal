@@ -128,16 +128,92 @@ def lookup(provider: str, model: str) -> ModelCapabilities | None:
 def accepts_modality(provider: str, model: str, modality: str) -> bool | None:
     """Whether ``model`` reads ``modality``: ``True``/``False``, or ``None`` if unknown.
 
-    Only OpenRouter enforces the registry, so every other provider is
-    *unknown* here. OpenRouter parses files (PDFs) itself for models without
-    native file input, so ``file`` is always accepted.
+    The registry is enforced for every provider (see :func:`gate_messages`),
+    but it only knows models something described: OpenRouter's catalog or a
+    pin. OpenRouter parses files (PDFs) itself for models without native file
+    input, so ``file`` is always accepted there.
     """
-    if modality in ("text", "file"):
+    if modality == "text":
         return True
-    if provider != "openrouter":
-        return None
+    if modality == "file" and provider == "openrouter":
+        return True
     caps = lookup(provider, model)
     return None if caps is None else caps.accepts(modality)
+
+
+def display_name(source: str) -> str | None:
+    """A short file name for a note; never an inline ``data:`` payload."""
+    if source.startswith("data:"):
+        return None
+    name = source.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return name[:80] or None
+
+
+def omission_note(kind: str, source: str = "") -> str:
+    """The visible text that stands in for media a model cannot read."""
+    name = display_name(source) if source else None
+    what = f"{kind} ({name})" if name else kind
+    return (
+        f"[{what} from earlier in the conversation omitted: this model does "
+        f"not accept {kind} input.]"
+    )
+
+
+def _kind_of(block: object) -> str | None:
+    from phoson_llm.utils import is_text_media_type, document_media_type
+    from phoson_llm.schemas import AudioBlock, ImageBlock, VideoBlock, DocumentBlock
+
+    if isinstance(block, ImageBlock):
+        return "image"
+    if isinstance(block, AudioBlock):
+        return "audio"
+    if isinstance(block, VideoBlock):
+        return "video"
+    if isinstance(block, DocumentBlock):
+        # Text-like documents are inlined as text by every adapter.
+        return None if is_text_media_type(document_media_type(block)) else "file"
+    return None
+
+
+def gate_messages(messages: list, provider: str, model: str) -> tuple[list, dict]:
+    """Replace media ``model`` cannot read with text notes, without mutating.
+
+    Returns ``(messages, omitted)``: the same list when nothing changes,
+    otherwise a copy where only the affected messages are new objects, and
+    ``omitted`` counts the replaced blocks by kind. The stored history is
+    never rewritten, so switching back to a capable model restores the
+    originals. Models the registry knows nothing about are left alone.
+    """
+    from dataclasses import replace
+
+    from phoson_llm.schemas import TextBlock
+
+    omitted: dict[str, int] = {}
+    out: list = []
+    for message in messages:
+        content = message.content
+        if isinstance(content, str):
+            out.append(message)
+            continue
+        blocks: list = []
+        changed = False
+        for block in content:
+            kind = _kind_of(block)
+            if kind is not None and accepts_modality(provider, model, kind) is False:
+                blocks.append(
+                    TextBlock(omission_note(kind, getattr(block, "source", "")))
+                )
+                omitted[kind] = omitted.get(kind, 0) + 1
+                changed = True
+            else:
+                blocks.append(block)
+        out.append(replace(message, content=blocks) if changed else message)
+    return (out if omitted else messages), omitted
+
+
+def describe_omitted(omitted: dict) -> str:
+    """``"3 image(s), 1 audio"`` for a :func:`gate_messages` count."""
+    return ", ".join(f"{n} {kind}" for kind, n in omitted.items())
 
 
 def set_capabilities(provider: str, model: str, input: list[str]) -> None:

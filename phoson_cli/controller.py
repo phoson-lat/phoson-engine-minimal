@@ -52,6 +52,11 @@ from phoson_agent.sessions import (
     orphan_recovery,
 )
 from phoson_agent.middleware import is_env_context
+from phoson_llm.capabilities import (
+    gate_messages,
+    describe_omitted,
+    set_capabilities,
+)
 from phoson_agent.plugins.offload import RetentionPolicy
 from phoson_agent.plugins.summarizer import safe_cut_index
 
@@ -70,6 +75,7 @@ from .theme import (
 )
 from .config import COMPACT_MODES, PhosonConfig, build_chat, save_config
 from .models import (
+    user_modalities,
     load_models_file,
     provider_settings,
     normalize_provider,
@@ -674,6 +680,7 @@ class SessionController:
         old_plugins = (
             list(getattr(old_engine, "_loaded_plugins", [])) if old_engine else []
         )
+        self._sync_modality_pins()
         self.chat = build_chat(self.config)
         # Release the old client's connection pool (e.g. Anthropic SDK
         # holds a persistent httpx.AsyncClient). Schedule on the running
@@ -2568,6 +2575,37 @@ class SessionController:
             notify_error(message)
             return LoadOutcome(ok=False, message=message)
 
+    def _sync_modality_pins(self) -> None:
+        """Pin the ``modalities`` the user declared in ``models.json``.
+
+        The registry only knows what OpenRouter's catalog says; this is how a
+        user tells it what a local or self-hosted model accepts (a text-only
+        Ollama model, a vision-capable vLLM one).
+        """
+        try:
+            declared = user_modalities(load_models_file())
+        except Exception:  # noqa: BLE001 - a bad file must not break a switch
+            return
+        for model, modalities in declared.items():
+            set_capabilities(self.config.provider, model, modalities)
+
+    def _warn_unreadable_media(self) -> None:
+        """Tell the user what the new model cannot read in this conversation."""
+        try:
+            path = (
+                self.tree.get_path(self.current_node_id) if self.current_node_id else []
+            )
+            _, omitted = gate_messages(path, self.config.provider, self.current_model)
+        except Exception:  # noqa: BLE001 - advisory only
+            return
+        if omitted:
+            self.sink.notify(
+                "warn",
+                f"{self.current_model} cannot read {describe_omitted(omitted)} "
+                "already in this conversation; they are sent as text notes. "
+                "Switching back to a model that reads them restores them.",
+            )
+
     async def _refresh_context_window(self) -> None:
         """Resolve and cache the context window for ``current_model``.
 
@@ -2619,6 +2657,8 @@ class SessionController:
             self.config.provider
         ):
             self.config.provider = provider
+        previous_model = self.current_model
+        self._sync_modality_pins()
         self.current_model = model
         self.config.model = model
         # Sub-agent model follows the main model unless explicitly overridden.
@@ -2636,6 +2676,8 @@ class SessionController:
         else:
             self._rebuild_engine()
         await self._refresh_context_window()
+        if model != previous_model:
+            self._warn_unreadable_media()
 
     def _apply_model_to_runtime(self, *, rebuild_chat: bool) -> None:
         """Propagate a (provider, model) switch into the live runtime in place.

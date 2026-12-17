@@ -11,6 +11,33 @@ picker of every configured provider (OpenRouter ordered by
 instead of silently degrading. API keys never live there; see
 [docs/api/phoson_cli.md](../api/phoson_cli.md).
 
+### Declaring what a model reads (`modalities`)
+
+OpenRouter publishes each model's input modalities, so those are known
+automatically. For any other provider (a local Ollama or vLLM model, a proxy)
+say it yourself in `models.json`:
+
+```json
+{
+  "models": {
+    "qwen3:8b": { "modalities": [] },
+    "llava:13b": { "modalities": ["image"] }
+  }
+}
+```
+
+`modalities` lists what the model reads beyond text: `image`, `audio`,
+`video`, `file`. Without an entry (and without a catalog) a model is
+*unknown* and receives everything, as before.
+
+When a model is known not to read something, `/attach`, `@file` mentions and
+`view_media` say so, and anything unreadable that is already in the
+conversation is sent as a text note instead (`[image (a.png) from earlier in
+the conversation omitted: this model does not accept image input.]`).
+**The stored conversation is never rewritten**, so switching back to a model
+that reads it restores the original. `/model` also tells you how many images,
+audio clips, ... the new model cannot read.
+
 ## `~/.phoson/config.toml`
 
 - `model` / `provider` — persisted by `/model` and `/provider`

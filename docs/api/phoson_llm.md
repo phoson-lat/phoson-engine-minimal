@@ -297,8 +297,12 @@ set_capabilities("openrouter", "my/model", ["image"])
   block the model does not accept becomes a visible text note
   (`[image (a.png) omitted: this model does not accept image input]`); videos
   go out as `video_url` parts. Files are never gated: OpenRouter parses PDFs
-  itself for models without native file input. Other adapters do not use the
-  registry yet.
+  itself for models without native file input.
+- `gate_messages(messages, provider, model)` returns a copy of a conversation
+  where media the model cannot read is replaced by text notes (and counts what
+  it replaced); the input is never mutated. The agent's
+  `ModalityGateMiddleware` applies it to every request for **any** provider
+  (through `wrap_llm_call`, so the engine's history keeps the originals).
 
 ### ToolDefinition
 
