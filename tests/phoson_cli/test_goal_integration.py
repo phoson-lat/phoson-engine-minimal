@@ -58,10 +58,11 @@ async def test_goal_drives_turns_until_reviewer_approves(tmp_path, monkeypatch) 
     assert goal.turns == 3 and goal.rejections == 1
     assert "make the thing" in prompts[0] and "GOAL_COMPLETE:" in prompts[0]
     assert "step one" not in prompts[0]
-    assert "REJECTED" in prompts[2] and "not yet" in prompts[2]
+    assert "rejected" in prompts[2] and "not yet" in prompts[2]
     # The turns rendered like normal ones, and the status was surfaced.
     assert any("[GOAL]" in text for text, _ in sink.user_messages)
     assert any("achieved" in msg for _, msg in sink.notifications)
+    assert not any("waking the agent" in msg for _, msg in sink.notifications)
     assert PACE_SECONDS > 0  # the real default still paces turns
 
 

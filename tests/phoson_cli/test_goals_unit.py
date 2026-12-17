@@ -162,7 +162,7 @@ async def test_claim_is_reviewed_rejected_then_approved(tmp_path) -> None:
     assert goal.rejections == 1 and goal.phase == "work"
     clock.t += PACE_SECONDS + 1
     feedback = drain(mgr)[0].text
-    assert "REJECTED" in feedback and "tests missing" in feedback
+    assert "rejected" in feedback and "tests missing" in feedback
 
     mgr.on_turn_end(done("GOAL_COMPLETE: fixed"), SESSION)
     await asyncio.gather(*mgr._reviews)
@@ -203,7 +203,7 @@ async def test_periodic_checkpoint_rejection_does_not_count(tmp_path) -> None:
             await asyncio.gather(*mgr._reviews)
         clock.t += PACE_SECONDS + 1
     assert goal.rejections == 0 and goal.turns_since_review == 0
-    assert "Checkpoint review" in drain(mgr)[0].text
+    assert "checkpoint" in drain(mgr)[0].text
 
 
 @pytest.mark.asyncio
@@ -270,3 +270,55 @@ def test_marker_detection_ignores_mid_sentence_mentions(tmp_path) -> None:
     drain(mgr)
     mgr.on_turn_end(done("I will write GOAL_BLOCKED: later maybe"), SESSION)
     assert goal.status == "active"
+
+
+# ── rendering ────────────────────────────────────────────────────────────
+
+
+def _render(text: str) -> str:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from phoson_cli.theme import DARK
+    from phoson_cli.formatting import render_user_turn
+
+    buf = StringIO()
+    Console(file=buf, width=90, force_terminal=False).print(
+        render_user_turn(text, DARK)
+    )
+    return buf.getvalue()
+
+
+def test_goal_messages_render_as_compact_cards(tmp_path) -> None:
+    from phoson_cli.goals import Goal, _first_prompt, _continue_prompt, _feedback_prompt
+
+    goal = Goal(
+        id="a",
+        objective="build it",
+        session_id=SESSION,
+        criteria="tests pass",
+        turns=3,
+        rejections=1,
+    )
+    start = _render(_first_prompt(goal))
+    assert "Goal started" in start and "build it" in start and "tests pass" in start
+    assert "GOAL_COMPLETE" not in start  # protocol stays out of the transcript
+
+    cont = _render(_continue_prompt(goal))
+    assert cont.strip().count("\n") == 0 and "turn 4" in cont and "build it" in cont
+    assert "retrying" in _render(_continue_prompt(goal, retry=True))
+
+    rejected = _render(_feedback_prompt(goal, False, True, "missing README"))
+    assert (
+        "rejected" in rejected and "(1/5)" in rejected and "missing README" in rejected
+    )
+    assert "checkpoint" in _render(_feedback_prompt(goal, False, False, "x")).lower()
+    assert "no verdict" in _render(_feedback_prompt(goal, None, True, ""))
+    assert "(none)" not in _render(_feedback_prompt(goal, None, True, ""))
+
+
+def test_goal_messages_do_not_become_session_titles() -> None:
+    from phoson_cli.session_titles import SessionTitler
+
+    assert "[GOAL]" in SessionTitler._WAKE_TITLE_PREFIXES

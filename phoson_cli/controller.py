@@ -1938,12 +1938,17 @@ class SessionController:
                 ]
                 if not wake_events:
                     return None  # a user turn consumed them in the meantime
-                self.sink.notify(
-                    "info",
-                    "Message(s) from other agents — waking the agent."
-                    if all(hasattr(plugin, "agent_name") for plugin, _ in wake_batches)
-                    else "Background wake(s) received — waking the agent.",
-                )
+                # A goal turn already shows its own card: no extra notice.
+                goals = self.__dict__.get("_goals")
+                if not all(plugin is goals for plugin, _ in wake_batches):
+                    self.sink.notify(
+                        "info",
+                        "Message(s) from other agents — waking the agent."
+                        if all(
+                            hasattr(plugin, "agent_name") for plugin, _ in wake_batches
+                        )
+                        else "Background wake(s) received — waking the agent.",
+                    )
                 wake_header = _render_wake_batches(wake_batches)
                 outcome = await self._execute_turn(
                     "", wake_events, source="monitor", wake_header=wake_header

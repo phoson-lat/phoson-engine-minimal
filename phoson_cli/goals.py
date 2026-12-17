@@ -616,47 +616,48 @@ def _short(goal: Goal, limit: int = 100) -> str:
 
 _MARKERS_HINT = f"`{COMPLETE_MARKER}` + evidence when done, `{BLOCKED_MARKER}` if stuck"
 
+#: Every goal message opens with ``[GOAL] <kind>[ · <detail>]``: the model reads
+#: it as-is and the front ends parse it (``formatting.render_goal_turn``) to draw
+#: a compact card instead of a user-coloured wall of text.
+GOAL_HEADER = "[GOAL]"
+
 
 def _first_prompt(goal: Goal) -> str:
     # The only long goal message: later turns are one-liners.
     return (
-        "[GOAL] Long-running goal: work autonomously over as many turns as it "
-        "takes, without asking for confirmation. You are re-activated after "
-        "every turn.\n"
+        f"{GOAL_HEADER} start\n"
         f"{_goal_block(goal)}\n"
-        f"When fully achieved, end with a line `{COMPLETE_MARKER}` + summary and "
-        "evidence (files, tests, commands); an independent reviewer verifies it "
-        f"against the real project, so never claim early. If you need a human, "
-        f"end with `{BLOCKED_MARKER} <need>`."
+        "Long-running goal: work autonomously over as many turns as it takes, "
+        "without asking for confirmation; you are re-activated after every "
+        f"turn. When fully achieved, end with a line `{COMPLETE_MARKER}` + "
+        "summary and evidence (files, tests, commands); an independent "
+        "reviewer verifies it against the real project, so never claim early. "
+        f"If you need a human, end with `{BLOCKED_MARKER} <need>`."
     )
 
 
 def _continue_prompt(goal: Goal, *, retry: bool = False, resumed: bool = False) -> str:
-    lead = (
-        "retry the failed turn"
-        if retry
-        else "resumed, re-check the current state"
-        if resumed
-        else f"turn {goal.turns + 1}"
-    )
-    return f"[GOAL] Continue ({lead}): {_short(goal)} — {_MARKERS_HINT}."
+    detail = "retry" if retry else "resumed" if resumed else f"turn {goal.turns + 1}"
+    note = {
+        "retry": "The previous turn failed; retry it. ",
+        "resumed": "The goal was resumed; re-check the current state first. ",
+    }.get(detail, "")
+    return f"{GOAL_HEADER} continue · {detail}\n{note}{_short(goal)} — {_MARKERS_HINT}."
 
 
 def _feedback_prompt(
     goal: Goal, verdict: bool | None, claimed: bool, feedback: str
 ) -> str:
     if verdict is False and claimed:
-        head = (
-            f"Reviewer REJECTED your completion claim "
-            f"({goal.rejections}/{goal.max_rejections})"
-        )
+        head = f"rejected · {goal.rejections}/{goal.max_rejections}"
     elif verdict is False:
-        head = f"Checkpoint review at turn {goal.turns}: not complete yet"
+        head = f"checkpoint · turn {goal.turns}"
     else:
-        head = "Reviewer gave no usable verdict; keep going and re-verify"
+        head = "no-verdict"
     return (
-        f"[GOAL] {head}: {_short(goal)}\n"
-        f"Feedback:\n{feedback or '(none)'}\n"
+        f"{GOAL_HEADER} {head}\n"
+        f"Goal: {_short(goal)}\n"
+        f"Reviewer feedback:\n{feedback or '(none)'}\n"
         f"Fix it, then {_MARKERS_HINT}."
     )
 

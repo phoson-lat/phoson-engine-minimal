@@ -95,6 +95,7 @@ class SessionTitler:
         "[MONITOR EVENTS]",
         "[BACKGROUND JOB EVENTS]",
         "[PEER MESSAGES]",
+        "[GOAL]",
     )
 
     #: Banner que la compactación inyecta como mensaje `user` (ver
