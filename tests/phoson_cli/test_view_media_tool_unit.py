@@ -242,3 +242,51 @@ def test_the_agent_tools_inject_the_parent_model_provider() -> None:
     from phoson_cli.tools.subagent import _AGENT_INJECT, _AGENTS_INJECT
 
     assert "model_provider" in _AGENT_INJECT and "model_provider" in _AGENTS_INJECT
+
+
+# ─── the permission gate judged the path as text; the tool checks what opens ─
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "key.png").write_bytes(b"-----BEGIN PRIVATE KEY-----")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_benign_path_swapped_for_a_link_into_a_credential_store_is_refused(
+    tmp_path, fake_home
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    shot = work / "shot.png"
+    shot.symlink_to(fake_home / ".ssh" / "key.png")  # swapped in after the check
+
+    result = _run(shot)
+
+    assert isinstance(result, str) and "protected location" in result
+    assert not (tmp_path / "media-cache").exists()  # nothing was copied
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_parent_directory_swapped_for_a_link_is_refused_at_open_time(
+    tmp_path, fake_home
+) -> None:
+    link = tmp_path / "pictures"
+    link.symlink_to(fake_home / ".ssh")  # a directory component became a link
+    snapshot = _module()._snapshot
+
+    with pytest.raises(PermissionError):
+        snapshot(link / "key.png", lexical=link / "key.png")
+
+
+def test_a_path_that_names_the_credential_store_is_left_to_the_permission_gate(
+    fake_home,
+) -> None:
+    # the gate already prompted for this one; the tool must not second-guess it
+    result = _run(fake_home / ".ssh" / "key.png")
+    assert isinstance(result, MediaToolResult)
