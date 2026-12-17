@@ -644,3 +644,10 @@ def test_host_zone_honours_tz_over_etc_localtime(monkeypatch) -> None:
     # explicit but unresolvable TZ: process-local time, not /etc/localtime
     monkeypatch.setenv("TZ", "Not/AZone")
     assert _host_zone() is None
+
+
+def test_host_zone_empty_tz_means_utc(monkeypatch) -> None:
+    from phoson_plugin_monitor.kinds import _host_zone
+
+    monkeypatch.setenv("TZ", "")
+    assert getattr(_host_zone(), "key", None) == "UTC"

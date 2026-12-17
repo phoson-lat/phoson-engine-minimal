@@ -115,6 +115,7 @@ jobs:
           tests/phoson_cli/test_provider_persistence_unit.py
           tests/phoson_cli/test_model_provider_persistence_unit.py
           tests/phoson_cli/test_model_persistence_unit.py
+          tests/phoson_cli/test_goals_unit.py
           -q
 
   # Computer Use on Windows (#251): exercises the real GDI BitBlt capture and

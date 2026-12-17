@@ -388,7 +388,9 @@ def _host_zone() -> tzinfo | None:
     back to ``/etc/localtime``, which ``TZ`` overrides.
     """
     tz_env = os.environ.get("TZ")
-    if tz_env:
+    if tz_env is not None:
+        if not tz_env:
+            return ZoneInfo("UTC")  # an empty TZ means UTC, not /etc/localtime
         name = tz_env.lstrip(":")
         if "zoneinfo/" in name:
             name = name.split("zoneinfo/", 1)[1]

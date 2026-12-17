@@ -558,7 +558,9 @@ def test_goal_saved_by_another_window_is_recovered_if_its_owner_dies(
     drain(owner)  # the owner is mid-turn...
     other.create("unrelated", "sess-2")  # ...when another window saves (adopts it)
     assert other.get(goal.id).in_flight
-    # the owner window dies; this one opens the session
+    assert other.pending_wakes(SESSION) == []  # a live owner looks the same
+    # the owner window dies; this one opens its session
+    other.rebase_costs(SESSION)
     assert other.pending_wakes(SESSION)[0].text.startswith("[GOAL] start")
 
 
@@ -649,3 +651,68 @@ def test_drain_skips_a_goal_another_window_just_stopped(tmp_path) -> None:
     assert window2.get(goal.id).wake_text  # stale copy still has the wake
     assert drain(window2) == []  # the stopped record wins: no extra turn
     assert window2.get(goal.id).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_stale_window_does_not_recover_a_goal_whose_review_started(
+    tmp_path,
+) -> None:
+    gate = asyncio.Event()
+
+    async def reviewer(_prompt: str) -> str:
+        await gate.wait()
+        return "VERDICT: APPROVED"
+
+    owner, _ = make(tmp_path, reviewer=reviewer)
+    goal = owner.create("g", SESSION)
+    drain(owner)  # on disk: in flight
+    stale, _ = make(tmp_path)  # loads it looking interrupted
+    owner.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)  # review starts
+    assert stale.pending_wakes(SESSION) == []  # adopts the changed record
+    assert stale.pending_wakes(SESSION) == []  # ...and does not recover it later
+    stale.create("unrelated", "sess-2")
+    assert stale.pending_wakes(SESSION) == []
+    gate.set()
+    await asyncio.gather(*owner._reviews)
+    assert owner.get(goal.id).status == "achieved"
+
+
+def test_stale_wake_claim_does_not_undo_a_pause(tmp_path) -> None:
+    window1, _ = make(tmp_path)
+    goal = window1.create("g", SESSION)
+    window2, _ = make(tmp_path)  # holds the pending first prompt
+    window1.pause(goal.id)
+    assert drain(window2) == []  # claimed against the paused record: dropped
+    fresh, _ = make(tmp_path)
+    assert fresh.get(goal.id).status == "paused"
+    assert fresh.pending_wakes(SESSION) == []
+
+
+@pytest.mark.asyncio
+async def test_old_review_finishing_keeps_the_new_one_marked_live(tmp_path) -> None:
+    gates = [asyncio.Event(), asyncio.Event()]
+    calls: list[int] = []
+
+    async def reviewer(_prompt: str) -> str:
+        n = len(calls)
+        calls.append(n)
+        await gates[n].wait()
+        return "VERDICT: REJECTED\nno"
+
+    clock = Clock()
+    mgr, _ = make(tmp_path, reviewer=reviewer, clock=clock)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)  # review A
+    mgr.pause(goal.id)
+    mgr.resume(goal.id, SESSION)
+    clock.t += PACE_SECONDS + 1
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: y"), SESSION)  # review B
+    gates[0].set()  # A finishes (stale) while B is still running
+    await asyncio.sleep(0.05)
+    assert goal.id in mgr._live
+    mgr.create("unrelated", "sess-2")  # an unrelated save
+    assert mgr.pending_wakes(SESSION) == [] and goal.phase == "reviewing"
+    gates[1].set()
+    await asyncio.gather(*mgr._reviews)

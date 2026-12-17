@@ -339,6 +339,8 @@ class GoalManager:
             except Exception:  # noqa: BLE001 — a UI refresh must not lose state
                 _LOGGER.debug("goal on_change failed", exc_info=True)
         if self._path is None:
+            if before_write is not None:
+                before_write({})
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -382,9 +384,6 @@ class GoalManager:
                 self._goals[gid] = fresh
             else:
                 local.__dict__.update(fresh.__dict__)
-            # Only work nobody here is still running can be "interrupted".
-            if gid not in self._live and self._interrupted(self._goals[gid]):
-                self._needs_recovery.add(gid)
         for gid, goal in self._goals.items():
             self._synced[gid] = asdict(goal)
 
@@ -571,24 +570,43 @@ class GoalManager:
         return [GoalWake(g.id, g.wake_text) for g in self._due(session_id)]
 
     def drain_pending_wakes(self, session_id: str | None = None) -> list[GoalWake]:
-        wakes = []
-        for goal in self._due(session_id):
-            wakes.append(GoalWake(goal.id, goal.wake_text))
-            goal.wake_text = ""
-            goal.in_flight = True
-            self._live.add(goal.id)
-        if wakes:
-            self._save()
-            # The save may have adopted a record another window finished
-            # (stopped, achieved...): do not run a turn for those.
-            wakes = [
-                w
-                for w in wakes
-                if (g := self._goals.get(w.goal_id)) is not None
-                and g.is_active
-                and g.in_flight
-            ]
-        return wakes
+        candidates = self._due(session_id)
+        if not candidates:
+            return []
+        claimed: list[GoalWake] = []
+
+        def claim(disk: dict[str, dict[str, Any]]) -> None:
+            # Under the file lock, against the record as it is now: if another
+            # window paused/stopped/advanced the goal since we last saw it,
+            # adopt that instead of overwriting it with a stale claim.
+            for goal in candidates:
+                item = disk.get(goal.id)
+                fresh = self._from_dict(item) if item is not None else None
+                clean = asdict(goal) == self._synced.get(goal.id)
+                if (
+                    fresh is not None
+                    and clean
+                    and asdict(fresh) != self._synced.get(goal.id)
+                ):
+                    goal.__dict__.update(fresh.__dict__)
+                    self._synced[goal.id] = asdict(goal)
+                    continue
+                claimed.append(GoalWake(goal.id, goal.wake_text))
+                goal.wake_text = ""
+                goal.in_flight = True
+                self._live.add(goal.id)
+
+        self._save(before_write=claim)
+        # The save can fail (lock timeout): then nothing was persisted and the
+        # claims are void; keep only wakes whose goal is still ours to run.
+        return [
+            w
+            for w in claimed
+            if (g := self._goals.get(w.goal_id)) is not None
+            and g.is_active
+            and g.in_flight
+            and g.id in self._live
+        ]
 
     def render_wake_message(self, events: list[GoalWake]) -> str:
         return "\n\n".join(event.text for event in events)
@@ -705,9 +723,18 @@ class GoalManager:
         Only that session's goals: the cost total now readable belongs to it,
         not to goals bound to other sessions.
         """
-        for goal in self._goals.values():
+        for gid, goal in self._goals.items():
             if goal.is_active and goal.session_id == session_id:
                 goal.cost_seen = self._cost()
+            # Opening a session is when interrupted work in it is picked up:
+            # a record another window is still driving looks identical to an
+            # orphan, so only goals of the session being opened are candidates.
+            if (
+                goal.session_id == session_id
+                and gid not in self._live
+                and self._interrupted(goal)
+            ):
+                self._needs_recovery.add(gid)
 
     def _cost(self) -> float:
         if self._cost_fn is None:
@@ -742,7 +769,11 @@ class GoalManager:
             return
         self._reviews.add(task)
         task.add_done_callback(self._reviews.discard)
-        task.add_done_callback(lambda _t, gid=goal.id: self._live.discard(gid))
+        task.add_done_callback(
+            lambda _t, g=goal, n=gen: (
+                self._live.discard(g.id) if g.review_gen == n else None
+            )
+        )
 
     async def _review(self, goal: Goal, report: str, claimed: bool, gen: int) -> None:
         assert self.reviewer is not None
