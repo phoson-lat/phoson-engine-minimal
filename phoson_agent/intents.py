@@ -801,6 +801,20 @@ SENSITIVE_HOME_PATHS: tuple[str, ...] = (
 )
 
 
+def is_sensitive_path(path: Path, *, resolve: bool = True) -> bool:
+    """Whether ``path`` is inside a credential store.
+
+    The same classifier the permission gate uses for ``filesystem_read_sensitive``,
+    exposed so a tool can re-apply it to the file it *actually* opened.
+    ``resolve=False`` judges the path as written (symlinks not followed), which
+    tells "the path names a credential store" from "the path leads into one".
+    """
+    try:
+        return _is_sensitive(path.resolve() if resolve else path)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _resolve_tool_path(raw: str, *, expand_user: bool) -> Path | None:
     try:
         path = Path(raw).expanduser() if expand_user else Path(raw)
@@ -860,6 +874,7 @@ __all__ = [
     "INTENT_FILESYSTEM_READ_SENSITIVE",
     "INTENT_FILESYSTEM_WRITE_OUTSIDE_WORKSPACE",
     "SENSITIVE_HOME_PATHS",
+    "is_sensitive_path",
     "SAFE_DEFAULT_INTENT_LEVELS",
     "split_redirects",
     "SHELL_COMMAND_TOOLS",

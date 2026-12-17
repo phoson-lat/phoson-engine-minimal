@@ -25,6 +25,7 @@ from phoson_llm.schemas import (
     DocumentBlock,
 )
 from phoson_agent.models import MediaBlock, MediaToolResult
+from phoson_agent.intents import is_sensitive_path
 from phoson_cli.attachments import (
     AUDIO_EXTS,
     IMAGE_EXTS,
@@ -64,7 +65,25 @@ def _prune(root: Path) -> None:
         pass
 
 
-def _snapshot(path: Path) -> tuple[Path, int]:
+def _opened_path(fd: int, fallback: Path) -> Path:
+    """The real path of an open descriptor (what was opened, not what was asked).
+
+    Linux and macOS can say; elsewhere the resolved path is the best answer.
+    """
+    try:
+        return Path(os.readlink(f"/proc/self/fd/{fd}"))
+    except OSError:
+        pass
+    try:
+        import fcntl
+
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), b"\0" * 1024)
+        return Path(raw.split(b"\0", 1)[0].decode())
+    except (ImportError, OSError, ValueError, AttributeError):
+        return fallback.resolve()
+
+
+def _snapshot(path: Path, lexical: Path | None = None) -> tuple[Path, int]:
     """Read ``path`` once and keep a private copy; return ``(copy, size)``.
 
     The model's request is built from the block, possibly many turns later,
@@ -75,15 +94,30 @@ def _snapshot(path: Path) -> tuple[Path, int]:
     and the block points at a copy only this user can reach. A copy, not a
     ``data:`` URL: sessions keep storing a path instead of megabytes of base64.
 
+    The permission gate judged the path *as text* before this ran. If the file
+    actually opened sits in a credential store while the path that was asked
+    for (``lexical``) does not look like one, a link was swapped in between
+    (or a parent directory became a link): refuse instead of copying it.
+
     Raises:
         OSError / ValueError: the file vanished, is not a regular file, is a
             symlink now, or is over the cap.
+        PermissionError: the opened file is in a protected location the
+            requested path did not name.
     """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Not a regular file: {path.name}")
+        opened = _opened_path(handle.fileno(), path)
+        if is_sensitive_path(opened) and not is_sensitive_path(
+            lexical or path, resolve=False
+        ):
+            raise PermissionError(
+                f"{path.name} leads into a protected location (a credential "
+                "store). Pass its real path so the permission prompt shows it."
+            )
         if info.st_size > MAX_ATTACHMENT_BYTES:
             raise ValueError("too large")
         data = handle.read(MAX_ATTACHMENT_BYTES + 1)
@@ -171,8 +205,11 @@ def _view_media(
     if refusal:
         return refusal
 
+    asked = Path(os.path.abspath(os.path.expanduser(path)))
     try:
-        copy, size = _snapshot(p)
+        copy, size = _snapshot(p, asked)
+    except PermissionError as exc:
+        return str(exc)
     except ValueError as exc:
         if str(exc) == "too large":
             return (
