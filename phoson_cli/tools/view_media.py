@@ -68,7 +68,9 @@ def _prune(root: Path) -> None:
 def _opened_path(fd: int, fallback: Path) -> Path:
     """The real path of an open descriptor (what was opened, not what was asked).
 
-    Linux and macOS can say; elsewhere the resolved path is the best answer.
+    Linux and macOS can say. Elsewhere (Windows) the resolved path is only a
+    best-effort answer, not a binding to the descriptor; failing closed there
+    would disable the tool, so the check degrades instead.
     """
     try:
         return Path(os.readlink(f"/proc/self/fd/{fd}"))
