@@ -26,16 +26,18 @@ This module has no UI or engine dependencies: the controller injects the
 reviewer, the cost reader and the notifier.
 """
 
+import os
 import re
 import json
 import time
 import uuid
 import asyncio
 import logging
+import contextlib
 from typing import Any, Literal
 from pathlib import Path
 from dataclasses import field, asdict, dataclass
-from collections.abc import Callable, Awaitable
+from collections.abc import Callable, Iterator, Awaitable
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +91,13 @@ class Goal:
     max_cost_usd: float | None = None
     review_every: int = DEFAULT_REVIEW_EVERY
     max_rejections: int = DEFAULT_MAX_REJECTIONS
-    cost_baseline: float = 0.0
+    #: Spend attributed to this goal so far (survives restarts and session
+    #: changes); ``cost_seen`` is the session total last folded into it.
+    spent_usd: float = 0.0
+    cost_seen: float = 0.0
+    #: Bumped on every start/pause/resume/stop so a stale reviewer run can
+    #: tell its result no longer applies.
+    review_gen: int = 0
     #: ``work`` (agent turns) or ``reviewing`` (a reviewer run is in flight).
     phase: str = "work"
     #: Text of the next wake; empty while a turn / review is in flight.
@@ -156,28 +164,44 @@ class GoalManager:
         self._on_change = on_change
         self._goals: dict[str, Goal] = {}
         self._reviews: set[asyncio.Task] = set()
+        self._synced: dict[str, dict[str, Any]] = {}
         self._load()
 
     # ── persistence ───────────────────────────────────────────────────────
 
-    def _load(self) -> None:
+    def _read_disk(self) -> dict[str, dict[str, Any]]:
         if self._path is None or not self._path.exists():
-            return
+            return {}
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             _LOGGER.warning("Could not read goals file %s", self._path, exc_info=True)
-            return
+            return {}
+        items = raw.get("goals", []) if isinstance(raw, dict) else []
+        return {
+            item["id"]: item
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+
+    @staticmethod
+    def _from_dict(item: dict[str, Any]) -> Goal | None:
         known = set(Goal.__dataclass_fields__)
-        for item in raw.get("goals", []) if isinstance(raw, dict) else []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                goal = Goal(**{k: v for k, v in item.items() if k in known})
-            except TypeError:
+        try:
+            return Goal(**{k: v for k, v in item.items() if k in known})
+        except TypeError:
+            return None
+
+    def _load(self) -> None:
+        for gid, item in self._read_disk().items():
+            goal = self._from_dict(item)
+            if goal is None:
                 continue
             self._recover(goal)
-            self._goals[goal.id] = goal
+            goal.cost_seen = self._cost()
+            self._goals[gid] = goal
+            # Recovery is in-memory: only a real change gets written back.
+            self._synced[gid] = asdict(goal)
 
     def _recover(self, goal: Goal) -> None:
         """Re-arm a goal whose previous process died mid-turn or mid-review."""
@@ -186,14 +210,49 @@ class GoalManager:
         if goal.phase == "reviewing" or (goal.in_flight and not goal.wake_text):
             goal.phase = "work"
             goal.in_flight = False
-            goal.wake_text = (
-                "The previous session ended while this goal was running. "
-                "Re-check the real state of the work, then continue; declare "
-                f"{COMPLETE_MARKER} only if it is truly done."
-            )
+            # The first prompt may never have reached durable history, so
+            # restate the whole goal rather than a one-line continuation.
+            goal.wake_text = _first_prompt(goal)
             goal.next_at = 0.0
 
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Cross-process lock around the goals file (best effort, 2 s cap)."""
+        assert self._path is not None
+        lock = self._path.with_suffix(".lock")
+        fd: int | None = None
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock.stat().st_mtime > 10:  # stale lock
+                        lock.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() > deadline:
+                    break  # better an unlocked save than a lost one
+                time.sleep(0.02)
+            except OSError:
+                break
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+                lock.unlink(missing_ok=True)
+
     def _save(self) -> None:
+        """Write this manager's changes, merged with what other windows saved.
+
+        Every controller sharing ``sessions_dir`` shares one file, so a save
+        is a locked read-modify-write: only goals *this* manager changed
+        replace their disk entry, and goals created or updated elsewhere are
+        adopted instead of being overwritten by a stale snapshot.
+        """
         if self._on_change is not None:
             try:
                 self._on_change()
@@ -201,14 +260,38 @@ class GoalManager:
                 _LOGGER.debug("goal on_change failed", exc_info=True)
         if self._path is None:
             return
-        payload = {"goals": [asdict(g) for g in self._goals.values()]}
-        tmp = self._path.with_suffix(".tmp")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
-            tmp.replace(self._path)
+            with self._file_lock():
+                disk = self._read_disk()
+                changed: set[str] = set()
+                for gid, goal in self._goals.items():
+                    current = asdict(goal)
+                    if current != self._synced.get(gid):
+                        disk[gid] = current
+                        changed.add(gid)
+                tmp = self._path.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"goals": list(disk.values())}, indent=1),
+                    encoding="utf-8",
+                )
+                tmp.replace(self._path)
         except OSError:
             _LOGGER.warning("Could not save goals to %s", self._path, exc_info=True)
+            return
+        for gid, item in disk.items():
+            if gid in changed:
+                continue
+            fresh = self._from_dict(item)
+            if fresh is None:
+                continue
+            local = self._goals.get(gid)
+            if local is None:
+                self._goals[gid] = fresh
+            else:
+                local.__dict__.update(fresh.__dict__)
+        for gid, goal in self._goals.items():
+            self._synced[gid] = asdict(goal)
 
     def _say(self, level: str, text: str) -> None:
         if self._notify is not None:
@@ -281,7 +364,7 @@ class GoalManager:
             max_hours=max_hours,
             max_cost_usd=max_cost_usd,
             review_every=DEFAULT_REVIEW_EVERY if review_every is None else review_every,
-            cost_baseline=self._cost(),
+            cost_seen=self._cost(),
         )
         goal.wake_text = _first_prompt(goal)
         self._goals[goal.id] = goal
@@ -289,6 +372,7 @@ class GoalManager:
         return goal
 
     def _finish(self, goal: Goal, status: str, note: str = "") -> None:
+        goal.review_gen += 1
         goal.status = status
         goal.note = note
         goal.phase = "work"
@@ -308,6 +392,8 @@ class GoalManager:
         goal = self.get(goal_id)
         if goal is None or not goal.is_active:
             return goal
+        self._account(goal)
+        goal.review_gen += 1
         goal.status = "paused"
         goal.note = note
         goal.wake_text = ""
@@ -333,14 +419,23 @@ class GoalManager:
         other = self.active(target)
         if other is not None and other.id != goal.id:
             raise ValueError(f"Goal [{other.id}] is already active in this session.")
+        rebound = target != goal.session_id
         goal.session_id = target
+        goal.review_gen += 1
         goal.status = "active"
         goal.note = ""
         goal.phase = "work"
         goal.in_flight = False
         goal.consecutive_errors = 0
         goal.next_at = 0.0
-        goal.wake_text = _continue_prompt(goal, resumed=True)
+        # Spending so far stays on the goal; the new session's running total
+        # becomes the reference for what is spent from here on.
+        goal.cost_seen = self._cost()
+        # A different session has none of the earlier conversation: restate
+        # the whole goal instead of a one-line continuation.
+        goal.wake_text = (
+            _first_prompt(goal) if rebound else _continue_prompt(goal, resumed=True)
+        )
         goal.updated_at = self._now()
         self._save()
         return goal
@@ -348,6 +443,21 @@ class GoalManager:
     # ── wake-provider protocol ────────────────────────────────────────────
 
     def _due(self, session_id: str | None) -> list[Goal]:
+        # A limit reached while idle (or restored after a long downtime) must
+        # end the goal before another turn is dispatched, not after it.
+        for goal in list(self._goals.values()):
+            if (
+                goal.is_active
+                and goal.phase == "work"
+                and not goal.in_flight
+                and (session_id is None or goal.session_id == session_id)
+            ):
+                reason = self._budget_exhausted(goal)
+                if reason:
+                    self._finish(goal, "exhausted", reason)
+                    self._say(
+                        "warn", f"{GLYPH_STOPPED} Goal {goal.id} · stopped, {reason}"
+                    )
         now = self._now()
         return [
             g
@@ -388,8 +498,12 @@ class GoalManager:
     def on_turn_end(self, outcome: Any, session_id: str) -> None:
         """Called by the controller after every turn of ``session_id``."""
         goal = self.active(session_id)
-        if goal is None or goal.phase != "work":
+        # Only a turn this goal started counts: a turn that was already
+        # running when the goal was created (or while it waited for a
+        # review) must not consume its first prompt.
+        if goal is None or goal.phase != "work" or not goal.in_flight:
             return
+        self._account(goal)
         now = self._now()
         status = getattr(outcome, "status", "")
         goal.in_flight = False
@@ -465,10 +579,22 @@ class GoalManager:
             if self._now() - goal.created_at >= goal.max_hours * 3600:
                 return f"reached the time limit ({goal.max_hours:g} h)"
         if goal.max_cost_usd is not None:
-            spent = max(0.0, self._cost() - goal.cost_baseline)
+            spent = goal.spent_usd + max(0.0, self._cost() - goal.cost_seen)
             if spent >= goal.max_cost_usd:
                 return f"reached the cost limit (${goal.max_cost_usd:g})"
         return ""
+
+    def _account(self, goal: Goal) -> None:
+        """Fold the session spend since last look into the goal's own total."""
+        now = self._cost()
+        goal.spent_usd += max(0.0, now - goal.cost_seen)
+        goal.cost_seen = now
+
+    def rebase_costs(self) -> None:
+        """The controller switched session: its cost total starts over."""
+        for goal in self._goals.values():
+            if goal.is_active:
+                goal.cost_seen = self._cost()
 
     def _cost(self) -> float:
         if self._cost_fn is None:
@@ -482,6 +608,8 @@ class GoalManager:
 
     def _start_review(self, goal: Goal, report: str, claimed: bool) -> None:
         goal.phase = "reviewing"
+        goal.review_gen += 1
+        gen = goal.review_gen
         goal.wake_text = ""
         self._save()
         what = "completion claimed" if claimed else f"checkpoint at turn {goal.turns}"
@@ -491,7 +619,7 @@ class GoalManager:
         )
         try:
             task = asyncio.get_running_loop().create_task(
-                self._review(goal, report, claimed), name=f"goal:{goal.id}:review"
+                self._review(goal, report, claimed, gen), name=f"goal:{goal.id}:review"
             )
         except RuntimeError:  # no loop (sync caller): skip the review, keep going
             goal.phase = "work"
@@ -501,7 +629,7 @@ class GoalManager:
         self._reviews.add(task)
         task.add_done_callback(self._reviews.discard)
 
-    async def _review(self, goal: Goal, report: str, claimed: bool) -> None:
+    async def _review(self, goal: Goal, report: str, claimed: bool, gen: int) -> None:
         assert self.reviewer is not None
         verdict: bool | None = None
         feedback = ""
@@ -513,8 +641,8 @@ class GoalManager:
         except Exception as exc:  # noqa: BLE001 — a failed review is not a verdict
             _LOGGER.warning("Goal review failed", exc_info=True)
             feedback = f"the reviewer could not run ({exc})"
-        if not goal.is_active or goal.phase != "reviewing":
-            return  # stopped/paused while the reviewer worked
+        if not goal.is_active or goal.phase != "reviewing" or goal.review_gen != gen:
+            return  # stopped/paused/resumed while the reviewer worked
         now = self._now()
         goal.phase = "work"
         goal.updated_at = now
@@ -624,6 +752,13 @@ _MARKERS_HINT = f"`{COMPLETE_MARKER}` + evidence when done, `{BLOCKED_MARKER}` i
 #: it as-is and the front ends parse it (``formatting.render_goal_turn``) to draw
 #: a compact card instead of a user-coloured wall of text.
 GOAL_HEADER = "[GOAL]"
+#: Closes a goal message, so anything the user typed after it stays separate.
+GOAL_END = "[/GOAL]"
+#: Reviewer feedback is model-written text derived from project files: it is
+#: delimited so the controller can mark it ``untrusted`` (never the user's own
+#: intent for the permission guardian), while the objective stays trusted.
+FEEDBACK_OPEN = "<goal-reviewer-feedback>"
+FEEDBACK_CLOSE = "</goal-reviewer-feedback>"
 
 
 def _first_prompt(goal: Goal) -> str:
@@ -636,7 +771,7 @@ def _first_prompt(goal: Goal) -> str:
         f"turn. When fully achieved, end with a line `{COMPLETE_MARKER}` + "
         "summary and evidence (files, tests, commands); an independent "
         "reviewer verifies it against the real project, so never claim early. "
-        f"If you need a human, end with `{BLOCKED_MARKER} <need>`."
+        f"If you need a human, end with `{BLOCKED_MARKER} <need>`.\n{GOAL_END}"
     )
 
 
@@ -646,7 +781,10 @@ def _continue_prompt(goal: Goal, *, retry: bool = False, resumed: bool = False) 
         "retry": "The previous turn failed; retry it. ",
         "resumed": "The goal was resumed; re-check the current state first. ",
     }.get(detail, "")
-    return f"{GOAL_HEADER} continue · {detail}\n{note}{_short(goal)} — {_MARKERS_HINT}."
+    return (
+        f"{GOAL_HEADER} continue · {detail}\n"
+        f"{note}{_short(goal)} — {_MARKERS_HINT}.\n{GOAL_END}"
+    )
 
 
 def _feedback_prompt(
@@ -658,12 +796,35 @@ def _feedback_prompt(
         head = f"checkpoint · turn {goal.turns}"
     else:
         head = "no-verdict"
+    body = (feedback or "(none)").replace(FEEDBACK_CLOSE, "").replace(FEEDBACK_OPEN, "")
     return (
         f"{GOAL_HEADER} {head}\n"
         f"Goal: {_short(goal)}\n"
-        f"Reviewer feedback:\n{feedback or '(none)'}\n"
-        f"Fix it, then {_MARKERS_HINT}."
+        f"{FEEDBACK_OPEN}\n{body}\n{FEEDBACK_CLOSE}\n"
+        f"Fix it, then {_MARKERS_HINT}.\n{GOAL_END}"
     )
+
+
+def split_untrusted(text: str) -> list[tuple[str, bool]]:
+    """Split a message into ``(text, untrusted)`` parts around reviewer feedback.
+
+    Only the delimited feedback (tags included) is untrusted; everything else,
+    objective and instructions, keeps the user's authority.
+    """
+    parts: list[tuple[str, bool]] = []
+    rest = text
+    while FEEDBACK_OPEN in rest:
+        before, _, tail = rest.partition(FEEDBACK_OPEN)
+        body, sep, after = tail.partition(FEEDBACK_CLOSE)
+        if not sep:  # unterminated: treat the whole remainder as untrusted
+            body, after = tail, ""
+        if before:
+            parts.append((before, False))
+        parts.append((f"{FEEDBACK_OPEN}{body}{FEEDBACK_CLOSE}", True))
+        rest = after
+    if rest or not parts:
+        parts.append((rest, False))
+    return parts
 
 
 def _review_prompt(goal: Goal, report: str, claimed: bool) -> str:

@@ -517,3 +517,57 @@ async def test_cron_kind_fires_with_prompt_then_stops_when_once() -> None:
             "prompt": "check",
         }
     ]
+
+
+def test_cron_rejects_slash_without_step() -> None:
+    for bad in ("*/ * * * *", "5/ * * * *", "mon/ * * * *"):
+        with pytest.raises(ValueError):
+            parse_cron(bad)
+    assert parse_cron("*/2 * * * *").minutes == frozenset(range(0, 60, 2))
+
+
+def test_cron_dst_repeated_hour_and_gap() -> None:
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    every = parse_cron("* * * * *")
+    # Inside the repeated hour (second pass): time moves forward, never back.
+    second = datetime(2026, 11, 1, 1, 0, 30, tzinfo=ny, fold=1)
+    nxt = every.next_after(second)
+    assert (
+        nxt.timestamp() > second.timestamp() and nxt.utcoffset() == second.utcoffset()
+    )
+    # Last minute of the first pass: the repeated hour is not skipped.
+    first = datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)
+    nxt = every.next_after(first)
+    assert (nxt.hour, nxt.minute, nxt.fold) == (1, 0, 1)
+    # A wall time inside the spring-forward gap does not exist: skip the day.
+    gap = parse_cron("30 2 * * *").next_after(datetime(2027, 3, 14, 1, 0, tzinfo=ny))
+    assert gap.date().isoformat() == "2027-03-15" and gap.hour == 2
+
+
+@pytest.mark.asyncio
+async def test_cron_skips_slot_missed_while_asleep() -> None:
+    from datetime import timedelta
+
+    from phoson_plugin_monitor.kinds import CronKind
+
+    now = [_utc(2026, 12, 17, 8, 59, 30)]
+    fired: list[str] = []
+
+    async def sleep(seconds: float) -> None:
+        if now[0] < _utc(2026, 12, 17, 9, 0, 0):
+            now[0] = _utc(2026, 12, 17, 12, 0, 0)  # the laptop slept until noon
+        else:
+            now[0] += timedelta(seconds=seconds)
+
+    async def fire(_n: str, _k: str, payload: dict) -> None:
+        fired.append(payload["scheduled_for"])
+
+    defn = MonitorDef(
+        name="daily",
+        kind="cron",
+        spec={"expression": "0 9 * * *", "timezone": "UTC", "once": True},
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert fired == ["2026-12-18T09:00:00+00:00"]  # not the stale 09:00 slot

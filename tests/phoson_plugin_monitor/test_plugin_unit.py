@@ -648,3 +648,20 @@ class TestCwdScope:
             assert plugin._store.get(key).fire_count == 1
         finally:
             await plugin.aclose()
+
+
+def test_split_cron_args_keeps_prompt_verbatim() -> None:
+    import pytest
+
+    from phoson_plugin_monitor._plugin import split_cron_args
+
+    assert split_cron_args('"0 9 * * 1-5" summarize yesterday\'s CI "fails"') == (
+        "0 9 * * 1-5",
+        'summarize yesterday\'s CI "fails"',
+    )
+    assert split_cron_args("*/5 * * * * check it") == ("*/5 * * * *", "check it")
+    assert split_cron_args("@daily do x") == ("@daily", "do x")
+    with pytest.raises(ValueError):
+        split_cron_args('"0 9 * * *')
+    with pytest.raises(ValueError):
+        split_cron_args("0 9")

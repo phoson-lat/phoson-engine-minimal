@@ -16,7 +16,7 @@ or weeks — and has an **independent reviewer** decide when it is really done.
    a human. Anything else means "keep going".
 3. On a completion claim — and as a checkpoint every `--review-every` turns
    (default 10) — a **fresh sub-agent** that did not do the work verifies the
-   real state of the project (read/search/run tools, no edits) and answers
+   real state of the project (read, search and `bash` tools; it has no file-edit tools and is instructed not to modify anything, but shell commands are only limited by your permissions, not sandboxed) and answers
    `VERDICT: APPROVED` or `VERDICT: REJECTED` with concrete feedback.
    Approved → the goal is *achieved*. Rejected → the feedback goes back to
    the agent. After 5 rejected claims the goal pauses for a human.
@@ -37,7 +37,7 @@ Flags: `--hours N` (wall-clock budget), `--turns N` (default 500),
 
 ## Safety
 
-- Budgets (turns, hours, cost) end the goal as *exhausted*.
+- Budgets (turns, hours, cost) end the goal as *exhausted*; the reviewer's spend counts against `--cost`.
 - Interrupting a turn (Esc/Ctrl+C) pauses the goal; repeated turn errors back
   off exponentially and pause after 5 in a row.
 - State lives in `~/.phoson/goals/goals.json`, so an unfinished goal

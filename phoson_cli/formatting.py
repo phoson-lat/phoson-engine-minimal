@@ -667,6 +667,9 @@ def render_monitor_wake_turn(
 # autonomous input, so each kind is a compact card, never a user band.
 
 _GOAL_HEADER: Final = "[GOAL]"
+_GOAL_END: Final = "[/GOAL]"
+_GOAL_FEEDBACK_OPEN: Final = "<goal-reviewer-feedback>"
+_GOAL_FEEDBACK_CLOSE: Final = "</goal-reviewer-feedback>"
 _GOAL_HEAD_RE = re.compile(r"^\[GOAL\]\s+([a-z-]+)(?:\s+·\s+(.*))?$")
 #: Feedback lines previewed under a review card (the full text is in context).
 _GOAL_FEEDBACK_LINES = 6
@@ -688,15 +691,13 @@ def _goal_fields(lines: list[str]) -> dict[str, str]:
 
 
 def _goal_feedback(lines: list[str]) -> list[str]:
-    """Reviewer feedback lines (between ``Reviewer feedback:`` and the hint)."""
-    if "Reviewer feedback:" not in lines:
+    """Reviewer feedback lines (between the feedback tags)."""
+    if _GOAL_FEEDBACK_OPEN not in lines:
         return []
-    body = lines[lines.index("Reviewer feedback:") + 1 :]
-    kept = [
-        ln.rstrip()
-        for ln in body
-        if ln.strip() and ln.strip() != "(none)" and not ln.startswith("Fix it,")
-    ]
+    start = lines.index(_GOAL_FEEDBACK_OPEN) + 1
+    end = lines.index(_GOAL_FEEDBACK_CLOSE) if _GOAL_FEEDBACK_CLOSE in lines else None
+    body = lines[start:end]
+    kept = [ln.rstrip() for ln in body if ln.strip() and ln.strip() != "(none)"]
     if len(kept) > _GOAL_FEEDBACK_LINES:
         kept = [*kept[: _GOAL_FEEDBACK_LINES - 1], "…"]
     return kept
@@ -714,7 +715,10 @@ def render_goal_turn(
 
     The raw text is the model's prompt and is never altered.
     """
-    lines = text.strip().split("\n")
+    # Whatever follows the closing line is the user's own text (typed while a
+    # goal wake was due): show it as a normal turn after the card.
+    body, closed, trailing = text.strip().partition(f"\n{_GOAL_END}")
+    lines = body.split("\n")
     match = _GOAL_HEAD_RE.match(lines[0].strip())
     kind, detail = (match.group(1), match.group(2) or "") if match else ("", "")
     fields = _goal_fields(lines[1:])
@@ -768,6 +772,8 @@ def render_goal_turn(
             items.append(head("◌", "Reviewer gave no verdict", theme.muted))
         for row in _goal_feedback(lines[1:]):
             items.append(Text(f"   {row[:160]}", style=theme.muted))
+    if closed and trailing.strip():
+        items.append(render_user_turn(trailing.strip(), theme, at=at))
     return Group(*items)
 
 

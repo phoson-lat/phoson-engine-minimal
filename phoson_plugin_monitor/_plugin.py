@@ -33,7 +33,6 @@ shell access until ``stop_monitor``.
 import os
 import re
 import json
-import shlex
 import asyncio
 import hashlib
 import logging
@@ -65,6 +64,31 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = "~/.phoson/monitors"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def split_cron_args(text: str) -> tuple[str, str]:
+    """Split ``/cron add`` arguments into ``(expression, prompt)``.
+
+    The expression is quoted (``"0 9 * * 1-5"``), an ``@alias``, or the first
+    five words. The prompt is everything after it, verbatim: apostrophes,
+    quotes and backslashes in it are the user's text, not shell syntax.
+
+    Raises:
+        ValueError: Unterminated quote or too few words.
+    """
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        end = text.find(text[0], 1)
+        if end == -1:
+            raise ValueError("Unterminated quote around the cron expression.")
+        return text[1:end].strip(), text[end + 1 :].strip()
+    if text.startswith("@"):
+        head, _, tail = text.partition(" ")
+        return head, tail.strip()
+    parts = text.split(None, 5)
+    if len(parts) < 5:
+        raise ValueError("A cron expression needs 5 fields (or an @alias).")
+    return " ".join(parts[:5]), (parts[5].strip() if len(parts) == 6 else "")
 
 
 def render_wake_message(events: list[WakeEvent]) -> str:
@@ -362,20 +386,18 @@ class MonitorPlugin(Plugin):
 
         if verb == "add":
             try:
-                parts = shlex.split(rest)
+                expression, prompt = split_cron_args(rest)
             except ValueError as exc:
-                context.notify("warn", f"Could not parse arguments: {exc}")
+                context.notify("warn", str(exc))
                 return True
-            if len(parts) < 2:
+            if not prompt:
                 context.notify(
                     "warn", 'Usage: /cron add "0 9 * * 1-5" <what the agent should do>'
                 )
                 return True
-            expression, prompt = parts[0], " ".join(parts[1:])
             digest = hashlib.sha1(f"{expression}|{prompt}".encode()).hexdigest()
-            name = f"cron-{digest[:6]}"
             result = await self._register_monitor(
-                name,
+                f"cron-{digest[:6]}",
                 "cron",
                 {"expression": expression, "prompt": prompt},
                 lambda: context.session_id or "",

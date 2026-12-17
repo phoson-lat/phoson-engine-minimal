@@ -306,6 +306,11 @@ class CommandKind:
                 await _call_fire(fire, defn.name, CommandKind.kind_name, payload)
 
 
+#: A slot older than this when the loop wakes was missed (e.g. the laptop
+#: slept), not merely delayed by timer jitter.
+_CRON_MAX_LATE_SECONDS = 120.0
+
+
 class CronKind:
     """Fire on a cron schedule, carrying the instruction the agent should run.
 
@@ -358,6 +363,11 @@ class CronKind:
                 if remaining <= 0:
                     break
                 await sleep_fn(min(remaining, 60.0))
+            # Woke far past the slot (host asleep): that run is missed, not
+            # late. Skip it and wait for the next future slot.
+            if (now_fn(tz) - target).total_seconds() > _CRON_MAX_LATE_SECONDS:
+                logger.info("cron %r skipped a missed slot (%s)", defn.name, target)
+                continue
             payload: dict[str, Any] = {
                 "expression": defn.spec["expression"],
                 "scheduled_for": target.isoformat(),

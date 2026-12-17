@@ -55,7 +55,7 @@ from phoson_agent.middleware import is_env_context
 from phoson_agent.plugins.offload import RetentionPolicy
 from phoson_agent.plugins.summarizer import safe_cut_index
 
-from .goals import GoalManager
+from .goals import FEEDBACK_OPEN, GoalManager, split_untrusted
 from .tasks import (
     TaskManager,
     ToolDetacher,
@@ -870,6 +870,12 @@ class SessionController:
         """The long-running goals of this controller (``/goal``)."""
         return self._goals
 
+    def _rebase_goal_costs(self) -> None:
+        """The session (and its cost total) changed: re-anchor goal spending."""
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            goals.rebase_costs()
+
     def _goals_changed(self) -> None:
         """A goal changed: make sure the wake loop runs to drive it."""
         try:
@@ -884,28 +890,39 @@ class SessionController:
         disk. Tools are the read/search/run set (no write/patch, no nested
         agents); the permission gate still applies to every call.
         """
-        from .tools.subagent import _run_one_subagent
+        from .tools.subagent import SubagentProgressTracker, _run_one_subagent
 
         extra = self.engine.context.extra
         available = extra.get("available_tools") or {}
         names = ("read_file", "list_dir", "grep", "glob", "bash", "web_fetch")
         tools = [available[name] for name in names if name in available]
         model = self.subagent_model or self.current_model
-        text, _fallback = await _run_one_subagent(
-            task=prompt,
-            chat=self.chat,
-            selected_tools=tools,
-            model=model,
-            max_iterations=self.config.max_iterations,
-            timeout_seconds=3600,
-            fallback_model=self.current_model,
-            middlewares=extra.get("middlewares"),
-            safe_mode=bool(extra.get("safe_mode", False)),
-            bash_confirmation=extra.get("bash_confirmation"),
-            plugin_ui=extra.get("plugin_ui"),
-            workspace=extra.get("workspace"),
-            cwd_provider=extra.get("cwd_provider"),
-        )
+        # Track the reviewer's spend: it runs outside the main stream, so
+        # nothing else would count it against the goal budget or the session.
+        tracker = SubagentProgressTracker()
+        index = tracker.register("goal review")
+        tracker.start(index)
+        try:
+            text, _fallback = await _run_one_subagent(
+                task=prompt,
+                chat=self.chat,
+                selected_tools=tools,
+                model=model,
+                max_iterations=self.config.max_iterations,
+                timeout_seconds=3600,
+                fallback_model=self.current_model,
+                progress=tracker,
+                index=index,
+                middlewares=extra.get("middlewares"),
+                safe_mode=bool(extra.get("safe_mode", False)),
+                bash_confirmation=extra.get("bash_confirmation"),
+                plugin_ui=extra.get("plugin_ui"),
+                workspace=extra.get("workspace"),
+                cwd_provider=extra.get("cwd_provider"),
+            )
+        finally:
+            # Counted even when the review fails or is cancelled midway.
+            self._session.metrics.total_cost_usd += tracker.tasks[index].cost_usd
         return text
 
     def _wake_providers(self) -> list[Any]:
@@ -1109,7 +1126,16 @@ class SessionController:
 
         mention_blocks: list[ContentBlock] = []
         if user_input:
-            pending_blocks.insert(0, _text_block(user_input))
+            if FEEDBACK_OPEN in user_input:
+                # Goal wake: reviewer feedback is model-written, so it travels
+                # as untrusted text; the objective stays the user's.
+                pending_blocks[0:0] = [
+                    TextBlock(text=part, untrusted=untrusted)
+                    for part, untrusted in split_untrusted(user_input)
+                    if part
+                ]
+            else:
+                pending_blocks.insert(0, _text_block(user_input))
             expanded = expand_file_mentions(user_input, cwd=Path.cwd())
             mention_blocks = list(expanded.blocks)
             attached = [
@@ -1954,6 +1980,14 @@ class SessionController:
                     "", wake_events, source="monitor", wake_header=wake_header
                 )
                 return outcome
+            except asyncio.CancelledError:
+                outcome = RunOutcome(status="cancelled")
+                raise
+            except Exception:
+                # A failed turn is an error (back off and retry), not a user
+                # interruption: the goal hook must be able to tell them apart.
+                outcome = RunOutcome(status="error")
+                raise
             finally:
                 # Always close the turn for plugins (a no-op drain still
                 # resets their per-turn state, e.g. the peers presence).
@@ -2010,6 +2044,7 @@ class SessionController:
         if callable(reset_view):
             reset_view()
         self._session.reset()
+        self._rebase_goal_costs()
         self._session.tree.cwd = str(Path.cwd())
         self.attachments.clear()
         self._pending_shell.clear()
@@ -2505,6 +2540,7 @@ class SessionController:
 
             self.attachments.clear()
             self._pending_shell.clear()
+            self._rebase_goal_costs()
             return LoadOutcome(ok=True)
         except FileNotFoundError:
             rollback()
