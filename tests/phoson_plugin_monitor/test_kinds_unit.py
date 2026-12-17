@@ -68,7 +68,7 @@ async def _poll_until(predicate, timeout: float = 10.0) -> None:
 
 class TestValidateSpec:
     def test_known_kinds(self) -> None:
-        assert known_kinds() == ["interval", "file", "command"]
+        assert known_kinds() == ["interval", "file", "command", "cron"]
 
     def test_unknown_kind(self) -> None:
         with pytest.raises(ValueError, match="Unknown monitor kind"):
@@ -416,3 +416,250 @@ class TestRunKind:
 
         with pytest.raises(ValueError):
             await run_kind(_defn("ghost", {}), fire, sleep_fn=FakeClock().sleep)
+
+
+# ── cron ─────────────────────────────────────────────────────────────────
+
+from datetime import UTC, datetime  # noqa: E402
+
+from phoson_plugin_monitor.cron import parse_cron  # noqa: E402
+
+
+def _utc(*args: int) -> datetime:
+    return datetime(*args, tzinfo=UTC)
+
+
+def test_cron_next_weekday_morning() -> None:
+    schedule = parse_cron("0 9 * * 1-5")
+    # Friday 2026-12-18 10:00 -> next is Monday 2026-12-21 09:00.
+    assert schedule.next_after(_utc(2026, 12, 18, 10, 0)) == _utc(2026, 12, 21, 9, 0)
+    # Strictly after: exactly 09:00 moves on to the next day.
+    assert schedule.next_after(_utc(2026, 12, 17, 9, 0)) == _utc(2026, 12, 18, 9, 0)
+
+
+def test_cron_steps_lists_names_and_aliases() -> None:
+    assert parse_cron("*/15 * * * *").minutes == frozenset({0, 15, 30, 45})
+    assert parse_cron("0 0 * jan,mar *").months == frozenset({1, 3})
+    assert parse_cron("0 0 * * sun").weekdays == frozenset({0})
+    assert parse_cron("0 0 * * 7").weekdays == frozenset({0})
+    assert parse_cron("@hourly").minutes == frozenset({0})
+
+
+def test_cron_dom_or_dow_when_both_restricted() -> None:
+    schedule = parse_cron("0 0 13 * 5")  # the 13th OR any Friday
+    assert schedule.next_after(_utc(2026, 12, 1, 0, 0)) == _utc(2026, 12, 4, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "* * * *",
+        "61 * * * *",
+        "* 24 * * *",
+        "5-1 * * * *",
+        "*/0 * * * *",
+        "x * * * *",
+    ],
+)
+def test_cron_rejects_invalid(bad: str) -> None:
+    with pytest.raises(ValueError):
+        parse_cron(bad)
+
+
+def test_cron_impossible_date_returns_none() -> None:
+    assert parse_cron("0 0 31 2 *").next_after(_utc(2026, 1, 1, 0, 0)) is None
+
+
+def test_cron_spec_validation() -> None:
+    assert "cron" in known_kinds()
+    spec = validate_spec(
+        "cron", {"expression": "0 9 * * *", "prompt": " hi ", "timezone": "UTC"}
+    )
+    assert spec["prompt"] == "hi" and spec["timezone"] == "UTC"
+    with pytest.raises(ValueError):
+        validate_spec("cron", {"expression": "nope"})
+    with pytest.raises(ValueError):
+        validate_spec("cron", {"expression": "0 9 * * *", "timezone": "Mars/Base"})
+
+
+@pytest.mark.asyncio
+async def test_cron_kind_fires_with_prompt_then_stops_when_once() -> None:
+    from phoson_plugin_monitor.kinds import CronKind
+
+    now = [_utc(2026, 12, 17, 8, 59, 30)]
+    fired: list[dict] = []
+
+    async def sleep(seconds: float) -> None:
+        from datetime import timedelta
+
+        now[0] += timedelta(seconds=seconds)
+
+    async def fire(_name: str, kind: str, payload: dict) -> None:
+        fired.append({"kind": kind, **payload})
+
+    defn = MonitorDef(
+        name="daily",
+        kind="cron",
+        spec={
+            "expression": "0 9 * * *",
+            "prompt": "check",
+            "timezone": "UTC",
+            "once": True,
+        },
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert fired == [
+        {
+            "kind": "cron",
+            "expression": "0 9 * * *",
+            "scheduled_for": "2026-12-17T09:00:00+00:00",
+            "prompt": "check",
+        }
+    ]
+
+
+def test_cron_rejects_slash_without_step() -> None:
+    for bad in ("*/ * * * *", "5/ * * * *", "mon/ * * * *"):
+        with pytest.raises(ValueError):
+            parse_cron(bad)
+    assert parse_cron("*/2 * * * *").minutes == frozenset(range(0, 60, 2))
+
+
+def test_cron_dst_repeated_hour_and_gap() -> None:
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    every = parse_cron("* * * * *")
+    # Inside the repeated hour (second pass): time moves forward, never back.
+    second = datetime(2026, 11, 1, 1, 0, 30, tzinfo=ny, fold=1)
+    nxt = every.next_after(second)
+    assert (
+        nxt.timestamp() > second.timestamp() and nxt.utcoffset() == second.utcoffset()
+    )
+    # Last minute of the first pass: the repeated hour is not skipped.
+    first = datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)
+    nxt = every.next_after(first)
+    assert (nxt.hour, nxt.minute, nxt.fold) == (1, 0, 1)
+    # A wall time inside the spring-forward gap does not exist: skip the day.
+    gap = parse_cron("30 2 * * *").next_after(datetime(2027, 3, 14, 1, 0, tzinfo=ny))
+    assert gap.date().isoformat() == "2027-03-15" and gap.hour == 2
+
+
+@pytest.mark.asyncio
+async def test_cron_skips_slot_missed_while_asleep() -> None:
+    from datetime import timedelta
+
+    from phoson_plugin_monitor.kinds import CronKind
+
+    now = [_utc(2026, 12, 17, 8, 59, 30)]
+    fired: list[str] = []
+
+    async def sleep(seconds: float) -> None:
+        if now[0] < _utc(2026, 12, 17, 9, 0, 0):
+            now[0] = _utc(2026, 12, 17, 12, 0, 0)  # the laptop slept until noon
+        else:
+            now[0] += timedelta(seconds=seconds)
+
+    async def fire(_n: str, _k: str, payload: dict) -> None:
+        fired.append(payload["scheduled_for"])
+
+    defn = MonitorDef(
+        name="daily",
+        kind="cron",
+        spec={"expression": "0 9 * * *", "timezone": "UTC", "once": True},
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert fired == ["2026-12-18T09:00:00+00:00"]  # not the stale 09:00 slot
+
+
+@pytest.mark.asyncio
+async def test_cron_waits_the_real_time_across_the_repeated_hour() -> None:
+    """01:59:30 EDT -> next slot 01:00 EST is 30 s ahead, not an hour behind."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from phoson_plugin_monitor.kinds import CronKind
+
+    ny = ZoneInfo("America/New_York")
+    now = [datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)]
+    slept: list[float] = []
+    fired: list[str] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        utc = now[0].astimezone(UTC) + timedelta(seconds=seconds)
+        now[0] = utc.astimezone(ny)
+
+    async def fire(_n: str, _k: str, payload: dict) -> None:
+        fired.append(payload["scheduled_for"])
+
+    defn = MonitorDef(
+        name="m",
+        kind="cron",
+        spec={"expression": "* * * * *", "timezone": "America/New_York", "once": True},
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert slept == [30.0]
+    assert fired == ["2026-11-01T01:00:00-05:00"]
+
+
+@pytest.mark.asyncio
+async def test_cron_without_timezone_uses_the_hosts_dst_aware_zone(
+    monkeypatch,
+) -> None:
+    """No ``timezone``: the host zone is resolved, so the repeated hour counts."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from phoson_plugin_monitor import kinds
+    from phoson_plugin_monitor.kinds import CronKind
+
+    ny = ZoneInfo("America/New_York")
+    monkeypatch.setattr(kinds, "_host_zone", lambda: ny)
+    now = [datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] = (now[0].astimezone(UTC) + timedelta(seconds=seconds)).astimezone(ny)
+
+    async def fire(_n: str, _k: str, _p: dict) -> None:
+        pass
+
+    defn = MonitorDef(
+        name="m", kind="cron", spec={"expression": "* * * * *", "once": True}
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda tz: now[0])
+    assert slept == [30.0]
+
+
+def test_host_zone_honours_tz_over_etc_localtime(monkeypatch) -> None:
+    from phoson_plugin_monitor.kinds import _host_zone
+
+    monkeypatch.setenv("TZ", ":/usr/share/zoneinfo/America/New_York")
+    assert getattr(_host_zone(), "key", None) == "America/New_York"
+    monkeypatch.setenv("TZ", "America/Mexico_City")
+    assert getattr(_host_zone(), "key", None) == "America/Mexico_City"
+    # explicit but unresolvable TZ: process-local time, not /etc/localtime
+    monkeypatch.setenv("TZ", "Not/AZone")
+    assert _host_zone() is None
+
+
+def test_host_zone_empty_tz_means_utc(monkeypatch) -> None:
+    from phoson_plugin_monitor.kinds import _host_zone
+
+    # The host's /etc/localtime is New York: an empty TZ must still win.
+    real = __import__("os").path.realpath
+    monkeypatch.setattr(
+        "os.path.realpath",
+        lambda path, *a, **k: (
+            "/usr/share/zoneinfo/America/New_York"
+            if path == "/etc/localtime"
+            else real(path, *a, **k)
+        ),
+    )
+    monkeypatch.setenv("TZ", "")
+    assert getattr(_host_zone(), "key", None) == "UTC"
+    monkeypatch.delenv("TZ")  # unset: now /etc/localtime applies
+    assert getattr(_host_zone(), "key", None) == "America/New_York"

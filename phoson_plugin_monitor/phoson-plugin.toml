@@ -3,7 +3,7 @@ schema = 1
 id = "phoson-plugin-monitor"
 name = "Monitors"
 version = "0.1.0"
-description = "Background monitors (interval, file and command watchers) that wake the agent when they fire."
+description = "Background monitors (interval, cron, file and command watchers) that wake the agent when they fire."
 entry = "phoson_plugin_monitor:plugin"
 license = "MIT"
 homepage = "https://github.com/phoson-lat/phoson-engine-minimal"
@@ -14,7 +14,7 @@ phoson = ">=0.57"
 
 [provides]
 tools = ["register_monitor", "list_monitors", "stop_monitor"]
-commands = ["/monitors"]
+commands = ["/monitors", "/cron"]
 
 [capabilities]
 network = false

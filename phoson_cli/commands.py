@@ -2254,6 +2254,125 @@ class CommandHandler:
         r.print_info(f"{task.summary_line()}\n{body}".rstrip())
         return True
 
+    async def _cmd_goal(self, cmd: Command) -> bool:
+        """``/goal <objective> [flags] | status|list|pause|resume|stop [id]``."""
+        import shlex
+
+        r = self._r
+        goals = self.session.goals
+        session_id = self.session.tree.session_id
+        cwd = str(self.session.tree.cwd or "")
+        text = cmd.args.strip()
+        verb, _, rest = text.partition(" ")
+        verb_l = verb.lower()
+        rest = rest.strip()
+
+        def _pick(word: str):
+            if word:
+                return goals.get(word)
+            return goals.active(session_id) or next(
+                (g for g in reversed(goals.goals(cwd)) if not g.is_terminal), None
+            )
+
+        if verb_l in ("", "status", "list", "ls"):
+            shown = goals.goals(cwd)
+            if not shown:
+                r.print_info(
+                    "No goals. Start one: /goal <objective> "
+                    "[--hours N --turns N --cost USD --criteria TEXT]"
+                )
+                return True
+            if verb_l in ("", "status") and (goal := _pick(rest)) is not None:
+                lines = [goal.summary_line(), f"  objective: {goal.objective}"]
+                if goal.criteria:
+                    lines.append(f"  criteria: {goal.criteria}")
+                lines.append(
+                    f"  turns {goal.turns}/{goal.max_turns} · reviews rejected "
+                    f"{goal.rejections}/{goal.max_rejections} · checkpoint every "
+                    f"{goal.review_every or 'never'} turns"
+                )
+                for entry in goal.history[-3:]:
+                    lines.append(
+                        f"  review @turn {entry['turn']}: {entry['verdict']}"
+                        + (
+                            f" — {entry['feedback'][:100]}"
+                            if entry.get("feedback")
+                            else ""
+                        )
+                    )
+                r.print_info("\n".join(lines))
+                return True
+            r.print_info("\n".join(g.summary_line() for g in shown))
+            return True
+
+        if verb_l in ("stop", "cancel", "pause", "resume", "continue"):
+            goal = _pick(rest)
+            if goal is None:
+                r.print_error("No goal to act on (see /goal list).")
+                return True
+            if verb_l in ("stop", "cancel"):
+                goals.stop(goal.id)
+                r.print_info(f"Goal [{goal.id}] stopped.")
+            elif verb_l == "pause":
+                goals.pause(goal.id)
+                r.print_info(f"Goal [{goal.id}] paused. /goal resume to continue.")
+            else:
+                try:
+                    goals.resume(goal.id, session_id)
+                except ValueError as exc:
+                    r.print_error(str(exc))
+                    return True
+                r.print_info(f"Goal [{goal.id}] resumed.")
+            return True
+
+        try:
+            parts = shlex.split(text)
+        except ValueError as exc:
+            r.print_error(f"Could not parse the goal: {exc}")
+            return True
+        opts: dict[str, str] = {}
+        words: list[str] = []
+        it = iter(parts)
+        flags = {
+            "--hours": "hours",
+            "--turns": "turns",
+            "--cost": "cost",
+            "--review-every": "review_every",
+            "--criteria": "criteria",
+        }
+        for part in it:
+            if part in flags:
+                value = next(it, None)
+                if value is None:
+                    r.print_error(f"{part} needs a value.")
+                    return True
+                opts[flags[part]] = value
+            else:
+                words.append(part)
+        try:
+            goal = goals.create(
+                " ".join(words),
+                session_id,
+                cwd,
+                criteria=opts.get("criteria", ""),
+                max_turns=int(opts["turns"]) if "turns" in opts else None,
+                max_hours=float(opts["hours"]) if "hours" in opts else None,
+                max_cost_usd=float(opts["cost"]) if "cost" in opts else None,
+                review_every=(
+                    int(opts["review_every"]) if "review_every" in opts else None
+                ),
+            )
+        except ValueError as exc:
+            r.print_error(str(exc))
+            return True
+        r.print_info(
+            f"Goal [{goal.id}] started: the agent will keep working turn after "
+            "turn and an independent reviewer will verify it. "
+            "/goal status · pause · stop. Tip: unattended runs stall on "
+            "permission prompts — consider /yolo or pre-approved tools."
+        )
+        return True
+
     async def _cmd_browser(self, cmd: Command) -> bool:
         """``/browser [setup|status|mode M|allow P|block P|clear|on|off]``."""
         from . import browser

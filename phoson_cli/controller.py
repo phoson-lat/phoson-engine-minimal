@@ -55,6 +55,7 @@ from phoson_agent.middleware import is_env_context
 from phoson_agent.plugins.offload import RetentionPolicy
 from phoson_agent.plugins.summarizer import safe_cut_index
 
+from .goals import FEEDBACK_OPEN, GoalManager, split_untrusted
 from .tasks import (
     TaskManager,
     ToolDetacher,
@@ -345,6 +346,16 @@ class SessionController:
         # A finished task must reach the agent even while it sits idle: the
         # first task starts the (otherwise plugin-gated) wake loop.
         self._tasks.add_listener(lambda _task: self.start_monitor_wake_loop())
+
+        # Long-running goals (``/goal``): a wake provider that queues the next
+        # turn after each one and has an independent reviewer verify the work.
+        self._goals = GoalManager(
+            Path(config.sessions_dir).parent / "goals" / "goals.json",
+            reviewer=self._run_goal_review,
+            cost_fn=lambda: self._session.metrics.total_cost_usd,
+            notify=lambda level, text: self.sink.notify(level, text),
+            on_change=self._goals_changed,
+        )
 
         # Summarization middleware. The provider/model fields are kept in
         # sync with the active config every time ``_rebuild_engine`` runs;
@@ -854,9 +865,71 @@ class SessionController:
         """
         return self.detacher.detach_all()
 
+    @property
+    def goals(self) -> GoalManager:
+        """The long-running goals of this controller (``/goal``)."""
+        return self._goals
+
+    def _rebase_goal_costs(self) -> None:
+        """The session (and its cost total) changed: re-anchor goal spending."""
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            goals.rebase_costs(self._session.tree.session_id)
+
+    def _goals_changed(self) -> None:
+        """A goal changed: make sure the wake loop runs to drive it."""
+        try:
+            self.start_monitor_wake_loop()
+        except RuntimeError:  # no running loop (sync caller): next turn starts it
+            pass
+
+    async def _run_goal_review(self, prompt: str) -> str:
+        """Run the independent goal reviewer: a fresh, tool-limited sub-agent.
+
+        It shares nothing with the main conversation except the project on
+        disk. Tools are the read/search/run set (no write/patch, no nested
+        agents); the permission gate still applies to every call.
+        """
+        from .tools.subagent import SubagentProgressTracker, _run_one_subagent
+
+        extra = self.engine.context.extra
+        available = extra.get("available_tools") or {}
+        names = ("read_file", "list_dir", "grep", "glob", "bash", "web_fetch")
+        tools = [available[name] for name in names if name in available]
+        model = self.subagent_model or self.current_model
+        # Track the reviewer's spend: it runs outside the main stream, so
+        # nothing else would count it against the goal budget or the session.
+        tracker = SubagentProgressTracker()
+        index = tracker.register("goal review")
+        tracker.start(index)
+        try:
+            text, _fallback = await _run_one_subagent(
+                task=prompt,
+                chat=self.chat,
+                selected_tools=tools,
+                model=model,
+                max_iterations=self.config.max_iterations,
+                timeout_seconds=3600,
+                fallback_model=self.current_model,
+                progress=tracker,
+                index=index,
+                middlewares=extra.get("middlewares"),
+                safe_mode=bool(extra.get("safe_mode", False)),
+                bash_confirmation=extra.get("bash_confirmation"),
+                plugin_ui=extra.get("plugin_ui"),
+                workspace=extra.get("workspace"),
+                cwd_provider=extra.get("cwd_provider"),
+            )
+        finally:
+            # Counted even when the review fails or is cancelled midway.
+            self._session.metrics.total_cost_usd += tracker.tasks[index].cost_usd
+        return text
+
     def _wake_providers(self) -> list[Any]:
         """Loaded wake plugins plus the background-task manager."""
-        return [*getattr(self.engine, "_loaded_plugins", []), self.tasks]
+        providers = [*getattr(self.engine, "_loaded_plugins", []), self.tasks]
+        goals = self.__dict__.get("_goals")
+        return [*providers, goals] if goals is not None else providers
 
     def _session_cwd(self) -> str:
         """Working directory of the active session (scopes the monitors)."""
@@ -995,6 +1068,10 @@ class SessionController:
         self._warmup_task = None
         # Background tasks die with the session (sub-agents cannot resume).
         await self.tasks.shutdown()
+        # Goals stay on disk; an unfinished review is re-armed on next load.
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            await goals.aclose()
         # Let tracked housekeeping (old clients / plugins closing) finish, so
         # quitting right after a rebuild cannot leave MCP servers running.
         pending = list(self.__dict__.get("_background_jobs", ()))
@@ -1049,7 +1126,16 @@ class SessionController:
 
         mention_blocks: list[ContentBlock] = []
         if user_input:
-            pending_blocks.insert(0, _text_block(user_input))
+            if FEEDBACK_OPEN in user_input:
+                # Goal wake: reviewer feedback is model-written, so it travels
+                # as untrusted text; the objective stays the user's.
+                pending_blocks[0:0] = [
+                    TextBlock(text=part, untrusted=untrusted)
+                    for part, untrusted in split_untrusted(user_input)
+                    if part
+                ]
+            else:
+                pending_blocks.insert(0, _text_block(user_input))
             expanded = expand_file_mentions(user_input, cwd=Path.cwd())
             mention_blocks = list(expanded.blocks)
             attached = [
@@ -1762,6 +1848,8 @@ class SessionController:
         resumes the providers a loop-less build could not start.
         """
         self._resume_wake_providers()
+        # ``__dict__``: partial controllers built without ``__init__`` (tests).
+        goals = self.__dict__.get("_goals")
         # Gate on the providers actually loaded, not on the ``enable_*``
         # flags: a wake plugin listed in ``[defaults].plugins`` (the wizard
         # and the desktop app load it that way) has its flag off, and the
@@ -1769,6 +1857,7 @@ class SessionController:
         if (
             not find_wake_plugins(list(getattr(self.engine, "_loaded_plugins", [])))
             and not self.tasks.tasks()
+            and not (goals is not None and goals.has_active())
         ):
             return
         if self._monitor_wake_task is not None and not self._monitor_wake_task.done():
@@ -1875,17 +1964,30 @@ class SessionController:
                 ]
                 if not wake_events:
                     return None  # a user turn consumed them in the meantime
-                self.sink.notify(
-                    "info",
-                    "Message(s) from other agents — waking the agent."
-                    if all(hasattr(plugin, "agent_name") for plugin, _ in wake_batches)
-                    else "Background wake(s) received — waking the agent.",
-                )
+                # A goal turn already shows its own card: no extra notice.
+                goals = self.__dict__.get("_goals")
+                if not all(plugin is goals for plugin, _ in wake_batches):
+                    self.sink.notify(
+                        "info",
+                        "Message(s) from other agents — waking the agent."
+                        if all(
+                            hasattr(plugin, "agent_name") for plugin, _ in wake_batches
+                        )
+                        else "Background wake(s) received — waking the agent.",
+                    )
                 wake_header = _render_wake_batches(wake_batches)
                 outcome = await self._execute_turn(
                     "", wake_events, source="monitor", wake_header=wake_header
                 )
                 return outcome
+            except asyncio.CancelledError:
+                outcome = RunOutcome(status="cancelled")
+                raise
+            except Exception:
+                # A failed turn is an error (back off and retry), not a user
+                # interruption: the goal hook must be able to tell them apart.
+                outcome = RunOutcome(status="error")
+                raise
             finally:
                 # Always close the turn for plugins (a no-op drain still
                 # resets their per-turn state, e.g. the peers presence).
@@ -1899,6 +2001,9 @@ class SessionController:
         plugins = list(getattr(self.engine, "_loaded_plugins", []))
         for notice in notify_turn_end(plugins, outcome):
             self.sink.notify("info", notice)
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            goals.on_turn_end(outcome, self._session.tree.session_id)
 
     def monitor_status(self) -> str | None:
         """Short status string for active background providers, or ``None``.
@@ -1939,6 +2044,7 @@ class SessionController:
         if callable(reset_view):
             reset_view()
         self._session.reset()
+        self._rebase_goal_costs()
         self._session.tree.cwd = str(Path.cwd())
         self.attachments.clear()
         self._pending_shell.clear()
@@ -2434,6 +2540,7 @@ class SessionController:
 
             self.attachments.clear()
             self._pending_shell.clear()
+            self._rebase_goal_costs()
             return LoadOutcome(ok=True)
         except FileNotFoundError:
             rollback()

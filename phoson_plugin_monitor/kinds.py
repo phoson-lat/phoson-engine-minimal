@@ -8,6 +8,8 @@ dependency-free (stdlib only):
 - ``file`` — poll a path or glob and fire on creation/change (mtime+size).
 - ``command`` — run a shell command on an interval; fire on non-zero exit
   or when the (truncated) output changes.
+- ``cron`` — fire on a 5-field cron schedule (wall clock, optional IANA
+  timezone), carrying an optional ``prompt`` for the agent to act on.
 
 ``sleep_fn`` and ``now_fn`` are injectable so tests can run the loops
 deterministically with a fake clock; production uses ``asyncio.sleep`` and
@@ -21,8 +23,11 @@ import hashlib
 import logging
 from typing import Any
 from pathlib import Path
+from datetime import tzinfo, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from collections.abc import Callable, Awaitable
 
+from .cron import parse_cron, instant_key
 from .storage import MonitorDef
 
 logger = logging.getLogger(__name__)
@@ -301,6 +306,126 @@ class CommandKind:
                 await _call_fire(fire, defn.name, CommandKind.kind_name, payload)
 
 
+#: A slot older than this when the loop wakes was missed (e.g. the laptop
+#: slept), not merely delayed by timer jitter.
+_CRON_MAX_LATE_SECONDS = 120.0
+
+
+class CronKind:
+    """Fire on a cron schedule, carrying the instruction the agent should run.
+
+    Runs missed during downtime (host closed, laptop asleep) are *skipped*,
+    not replayed: after a restart the loop waits for the next future slot.
+    """
+
+    kind_name = "cron"
+
+    @staticmethod
+    def validate_spec(spec: dict) -> dict:
+        expression = _require_str(spec, "expression").strip()
+        parse_cron(expression)
+        tz_name = spec.get("timezone")
+        if tz_name is not None:
+            _zone(tz_name)
+        prompt = spec.get("prompt", "")
+        if not isinstance(prompt, str):
+            raise ValueError("spec.prompt must be a string")
+        once = spec.get("once", False)
+        if not isinstance(once, bool):
+            raise ValueError("spec.once must be a boolean")
+        out: dict = {"expression": expression, "prompt": prompt.strip(), "once": once}
+        if tz_name is not None:
+            out["timezone"] = tz_name
+        return out
+
+    @staticmethod
+    async def run(
+        defn: MonitorDef,
+        fire: FireCallback,
+        *,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        now_fn: Callable[[tzinfo | None], datetime] = datetime.now,
+    ) -> None:
+        schedule = parse_cron(str(defn.spec["expression"]))
+        tz = _zone(defn.spec.get("timezone"))
+        prompt = str(defn.spec.get("prompt", ""))
+        once = bool(defn.spec.get("once", False))
+        while True:
+            now = now_fn(tz)
+            target = schedule.next_after(now)
+            if target is None:
+                logger.warning("cron %r never fires again", defn.name)
+                return
+            # Sleep in bounded chunks and re-check the wall clock: a long
+            # asyncio.sleep drifts across suspend/resume and DST changes.
+            while True:
+                remaining = instant_key(target) - instant_key(now_fn(tz))
+                if remaining <= 0:
+                    break
+                await sleep_fn(min(remaining, 60.0))
+            # Woke far past the slot (host asleep): that run is missed, not
+            # late. Skip it and wait for the next future slot.
+            if instant_key(now_fn(tz)) - instant_key(target) > _CRON_MAX_LATE_SECONDS:
+                logger.info("cron %r skipped a missed slot (%s)", defn.name, target)
+                continue
+            payload: dict[str, Any] = {
+                "expression": defn.spec["expression"],
+                "scheduled_for": target.isoformat(),
+            }
+            if prompt:
+                payload["prompt"] = prompt
+            await _call_fire(fire, defn.name, CronKind.kind_name, payload)
+            if once:
+                return
+
+
+def _host_zone() -> tzinfo | None:
+    """The host's IANA zone, if resolvable (``None``: naive local time).
+
+    ``TZ`` wins when set, as it does for the process's own local time: an IANA
+    name or a path into a zoneinfo directory (``:/usr/share/zoneinfo/X``).
+    A ``TZ`` we cannot map to an IANA zone yields ``None`` rather than falling
+    back to ``/etc/localtime``, which ``TZ`` overrides.
+    """
+    tz_env = os.environ.get("TZ")
+    if tz_env is not None:
+        if not tz_env:
+            return ZoneInfo("UTC")  # an empty TZ means UTC, not /etc/localtime
+        name = tz_env.lstrip(":")
+        if "zoneinfo/" in name:
+            name = name.split("zoneinfo/", 1)[1]
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return None
+    try:
+        target = os.path.realpath("/etc/localtime")
+        if "zoneinfo/" in target:
+            return ZoneInfo(target.split("zoneinfo/", 1)[1])
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        pass
+    return None
+
+
+def _zone(name: Any) -> tzinfo | None:
+    """IANA zone for ``name``; the host's own zone when unset.
+
+    Resolving the host zone to a real IANA zone keeps DST handling correct
+    (repeated/missing local hours). When it cannot be resolved, ``None`` means
+    plain naive local wall-clock time.
+    """
+    if name is None:
+        return _host_zone()
+    if not isinstance(name, str) or not name:
+        raise ValueError(
+            "spec.timezone must be an IANA name like 'America/Mexico_City'"
+        )
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ValueError(f"spec.timezone {name!r} is not a known IANA zone") from None
+
+
 async def _call_fire(
     fire: FireCallback, name: str, kind: str, payload: dict[str, Any]
 ) -> None:
@@ -313,6 +438,7 @@ _KINDS: dict[str, type] = {
     "interval": IntervalKind,
     "file": FileKind,
     "command": CommandKind,
+    "cron": CronKind,
 }
 
 

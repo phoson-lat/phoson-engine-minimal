@@ -110,6 +110,7 @@ can contribute more; `/help` lists everything active in a session.
 | `/env` | — | Show provider, model and session info |
 | `/cost` | — | Show running cost in USD/credits |
 | `/tasks` | — | Background tasks: list, <n> output, cancel/approve/deny <n> |
+| `/goal` | — | Long-running goal with an independent reviewer: /goal <objective> [--hours N --turns N --cost USD --review-every N --criteria TEXT] \| status\|list\|pause\|resume\|stop [id] |
 | `/tokens` | — | Show running input/output token totals |
 | `/steps` | — | Show the number of agent steps so far |
 | `/auth` | — | Sign in/out of subscription providers (ChatGPT, Google Code Assist) |

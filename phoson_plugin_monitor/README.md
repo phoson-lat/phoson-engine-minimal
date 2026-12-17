@@ -13,8 +13,17 @@ reschedules itself. This plugin fills that gap using only the canonical
 | Kind | Spec | Fires when |
 |------|------|------------|
 | `interval` | `{"seconds": N, "once": bool}` | N seconds pass (once), or every N seconds |
+| `cron` | `{"expression": "m h dom mon dow", "prompt": str, "timezone": IANA, "once": bool}` | the cron schedule is due (wall clock); delivers `prompt` as an instruction |
 | `file` | `{"path": p, "event": "created"\|"changed"\|"both", "poll_seconds": N}` | a path/glob appears, or its mtime/size changes |
 | `command` | `{"command": cmd, "interval_seconds": N, "timeout_seconds": M}` | the shell command exits non-zero, times out, or its output changes |
+
+`cron` accepts `*`, lists, ranges, `*/n`, month/weekday names and the
+`@hourly/@daily/@weekly/@monthly/@yearly` aliases, in the host's local time
+unless `timezone` is set. Runs missed while the host was closed are
+**skipped**, not replayed. Create one with `register_monitor(kind="cron")`
+or from the CLI: `/cron add "0 9 * * 1-5" summarize yesterday's CI failures`,
+`/cron list`, `/cron rm <name>`. The agent only wakes while a Phoson session
+is running in that directory.
 
 Files are **polled** (no inotify) so the plugin stays stdlib-only and
 cross-platform. `command` output is captured (stdout+stderr, tail up to

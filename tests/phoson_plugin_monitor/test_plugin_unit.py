@@ -59,6 +59,7 @@ class TestToolSchemas:
             "interval",
             "file",
             "command",
+            "cron",
         ]
         # Injected kw-only parameter must NOT leak into the schema.
         assert "session_id_provider" not in params["properties"]
@@ -435,7 +436,7 @@ _NOTIFIES: list[tuple[str, str]] = []
 class TestMonitorsCommand:
     def test_spec_declares_handler(self) -> None:
         commands = MonitorPlugin().get_commands()
-        assert len(commands) == 1
+        assert [c.names for c in commands] == [("/monitors",), ("/cron",)]
         assert commands[0].names == ("/monitors",)
         assert commands[0].handler == "handle_monitors"
         assert commands[0].primary == "/monitors"
@@ -647,3 +648,20 @@ class TestCwdScope:
             assert plugin._store.get(key).fire_count == 1
         finally:
             await plugin.aclose()
+
+
+def test_split_cron_args_keeps_prompt_verbatim() -> None:
+    import pytest
+
+    from phoson_plugin_monitor._plugin import split_cron_args
+
+    assert split_cron_args('"0 9 * * 1-5" summarize yesterday\'s CI "fails"') == (
+        "0 9 * * 1-5",
+        'summarize yesterday\'s CI "fails"',
+    )
+    assert split_cron_args("*/5 * * * * check it") == ("*/5 * * * *", "check it")
+    assert split_cron_args("@daily do x") == ("@daily", "do x")
+    with pytest.raises(ValueError):
+        split_cron_args('"0 9 * * *')
+    with pytest.raises(ValueError):
+        split_cron_args("0 9")

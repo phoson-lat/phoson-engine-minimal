@@ -495,6 +495,8 @@ def render_user_turn(
         return render_task_results_turn(text, theme, at=at)
     if text.lstrip().startswith(_PEER_WAKE_HEADER):
         return render_peer_wake_turn(text, theme, at=at)
+    if text.lstrip().startswith(_GOAL_HEADER):
+        return render_goal_turn(text, theme, at=at)
     if text.lstrip().startswith(_WAKE_HEADERS):
         return render_monitor_wake_turn(text, theme, at=at)
     return Group(_HighlightedBlock(_user_line(text, theme, at), theme.badge_user))
@@ -659,6 +661,122 @@ def render_monitor_wake_turn(
     return Group(line)
 
 
+# ── Goal turns (phoson_cli.goals) ────────────────────────────────────────────
+#
+# ``/goal`` messages open with ``[GOAL] <kind>[ · <detail>]``. They are
+# autonomous input, so each kind is a compact card, never a user band.
+
+_GOAL_HEADER: Final = "[GOAL]"
+_GOAL_END: Final = "[/GOAL]"
+_GOAL_FEEDBACK_OPEN: Final = "<goal-reviewer-feedback>"
+_GOAL_FEEDBACK_CLOSE: Final = "</goal-reviewer-feedback>"
+_GOAL_HEAD_RE = re.compile(r"^\[GOAL\]\s+([a-z-]+)(?:\s+·\s+(.*))?$")
+#: Feedback lines previewed under a review card (the full text is in context).
+_GOAL_FEEDBACK_LINES = 6
+#: Lead-ins ``goals._continue_prompt`` puts before the objective.
+_GOAL_NOTES: Final = (
+    "The previous turn failed; retry it. ",
+    "The goal was resumed; re-check the current state first. ",
+)
+
+
+def _goal_fields(lines: list[str]) -> dict[str, str]:
+    """``Goal:`` / ``Acceptance criteria:`` values from a goal message."""
+    fields: dict[str, str] = {}
+    for line in lines:
+        for key, label in (("goal", "Goal: "), ("criteria", "Acceptance criteria: ")):
+            if line.startswith(label):
+                fields[key] = line[len(label) :].strip()
+    return fields
+
+
+def _goal_feedback(lines: list[str]) -> list[str]:
+    """Reviewer feedback lines (between the feedback tags)."""
+    if _GOAL_FEEDBACK_OPEN not in lines:
+        return []
+    start = lines.index(_GOAL_FEEDBACK_OPEN) + 1
+    end = lines.index(_GOAL_FEEDBACK_CLOSE) if _GOAL_FEEDBACK_CLOSE in lines else None
+    body = lines[start:end]
+    kept = [ln.rstrip() for ln in body if ln.strip() and ln.strip() != "(none)"]
+    if len(kept) > _GOAL_FEEDBACK_LINES:
+        kept = [*kept[: _GOAL_FEEDBACK_LINES - 1], "…"]
+    return kept
+
+
+def render_goal_turn(
+    text: str, theme: Theme, at: "datetime.datetime | None" = None
+) -> Group:
+    """Render a ``/goal`` message as a compact card.
+
+    - ``start``: ``🎯 Goal started`` + the objective and criteria.
+    - ``continue``: one dim line (``🎯 Goal · turn 4 · <objective>``).
+    - ``rejected`` / ``checkpoint`` / ``no-verdict``: a coloured reviewer line
+      plus the first lines of its feedback.
+
+    The raw text is the model's prompt and is never altered.
+    """
+    # Whatever follows the closing line is the user's own text (typed while a
+    # goal wake was due): show it as a normal turn after the card.
+    body, closed, trailing = text.strip().partition(f"\n{_GOAL_END}")
+    lines = body.split("\n")
+    match = _GOAL_HEAD_RE.match(lines[0].strip())
+    kind, detail = (match.group(1), match.group(2) or "") if match else ("", "")
+    fields = _goal_fields(lines[1:])
+    stamp = f" at {format_timestamp(at)}" if at is not None else ""
+
+    def head(icon: str, label: str, color: str, *, stamped: bool = True) -> Text:
+        line = Text()
+        line.append(f"{icon} ", style=f"bold {color}".strip())
+        line.append(label, style=f"bold {color}".strip())
+        if stamp and stamped:
+            line.append(stamp, style=theme.muted_deep)
+        return line
+
+    items: list[RenderableType] = []
+    if kind == "start":
+        items.append(head("🎯", "Goal started", theme.accent))
+        items.append(Text(f"   {fields.get('goal', '')}", style=theme.text))
+        if fields.get("criteria"):
+            items.append(Text(f"   criteria: {fields['criteria']}", style=theme.muted))
+    elif kind == "continue":
+        line = head("🎯", "Goal", theme.accent, stamped=False)
+        label = {"retry": "retrying a failed turn", "resumed": "resumed"}.get(
+            detail, detail
+        )
+        line.append(f" · {label}", style=theme.muted)
+        # The one-liner's objective is the text before the marker hint.
+        body = lines[1] if len(lines) > 1 else ""
+        objective = body.split(" — ")[0].strip()
+        for prefix in (
+            "The previous turn failed; retry it. ",
+            "The goal was resumed; re-check the current state first. ",
+        ):
+            objective = objective.removeprefix(prefix)
+        if objective:
+            line.append(f" · {objective}", style=theme.muted_deep)
+        items.append(line)
+    else:
+        if kind == "rejected":
+            items.append(
+                head(
+                    "↩",
+                    f"Reviewer rejected the completion claim ({detail})",
+                    theme.warn,
+                )
+            )
+        elif kind == "checkpoint":
+            items.append(
+                head("◌", f"Checkpoint review · {detail}: not done yet", theme.warn)
+            )
+        else:
+            items.append(head("◌", "Reviewer gave no verdict", theme.muted))
+        for row in _goal_feedback(lines[1:]):
+            items.append(Text(f"   {row[:160]}", style=theme.muted))
+    if closed and trailing.strip():
+        items.append(render_user_turn(trailing.strip(), theme, at=at))
+    return Group(*items)
+
+
 def _parse_peer_messages(text: str) -> list[tuple[str, str, str]]:
     """Recover ``(kind, sender, body)`` triples from a peer wake payload."""
     messages: list[tuple[str, str, str]] = []
@@ -722,8 +840,31 @@ def render_peer_wake_turn(
     return Group(*items)
 
 
+#: Goal status notices (``phoson_cli.goals``) open ``<glyph> Goal <id> …``.
+_GOAL_NOTICE_COLORS: Final = {"✓": "ok", "◌": "accent", "⏸": "warn", "■": "warn"}
+
+
+def _render_goal_notice(message: str, theme: Theme) -> Text | None:
+    """Styled goal status line, or ``None`` when ``message`` is not one."""
+    glyph = message[:1]
+    color_name = _GOAL_NOTICE_COLORS.get(glyph)
+    if color_name is None or not message[1:].startswith(" Goal "):
+        return None
+    color = getattr(theme, color_name)
+    head, sep, tail = message[2:].partition(" · ")
+    line = Text("  ")
+    line.append(f"{glyph} ", style=f"bold {color}".strip())
+    line.append(head, style=f"bold {color}".strip())
+    if sep:
+        line.append(f" · {tail}", style=theme.muted)
+    return line
+
+
 def render_notice(kind: str, message: str, theme: Theme) -> Text:
     """Render an info/warn/error status line (see ``AgentEventSink.notify``)."""
+    goal_line = _render_goal_notice(message, theme)
+    if goal_line is not None:
+        return goal_line
     if kind == "warn":
         return Text(f"  ⚠ {message}", style=theme.warn)
     if kind == "error":

@@ -84,6 +84,7 @@ HELP_CATEGORIES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
             "/sessions",
             "/delete",
             "/tasks",
+            "/goal",
         ),
     ),
     ("Model", ("/model", "/provider", "/subagent-model", "/reasoning-effort")),
@@ -293,6 +294,13 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
         "Background tasks: list, <n> output, cancel/approve/deny <n>",
         "_cmd_tasks",
     ),
+    CommandSpec(
+        ("/goal",),
+        "Long-running goal with an independent reviewer: /goal <objective> "
+        "[--hours N --turns N --cost USD --review-every N --criteria TEXT] | "
+        "status|list|pause|resume|stop [id]",
+        "_cmd_goal",
+    ),
     CommandSpec(("/tokens",), "Show running input/output token totals", "_cmd_tokens"),
     CommandSpec(("/steps",), "Show the number of agent steps so far", "_cmd_steps"),
     CommandSpec(
@@ -356,6 +364,8 @@ RUN_SAFE_COMMANDS: Final[frozenset[str]] = frozenset(
         "/skills",
         # Background tasks run beside the turn by design.
         "/tasks",
+        # Goal control must work mid-run (pause/stop/status of a running goal).
+        "/goal",
     }
 )
 
