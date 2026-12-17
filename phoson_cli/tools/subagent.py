@@ -110,6 +110,8 @@ def _subagent_context(
     plugin_ui: Any,
     workspace: str | None = None,
     cwd_provider: Any = None,
+    model_provider: Any = None,
+    model_name: str | None = None,
 ) -> AgentContext:
     """Fresh :class:`AgentContext` for a sub-agent engine (#174/F-01).
 
@@ -142,6 +144,14 @@ def _subagent_context(
         ctx.extra["workspace"] = workspace
     if cwd_provider is not None:
         ctx.extra["cwd_provider"] = cwd_provider
+    if model_provider is not None and model_name is not None:
+        # Media tools check the model that will actually read the file: the
+        # parent's provider (the child clones its chat) with *this attempt's*
+        # model, so a fallback model is judged on its own capabilities.
+        def _child_model() -> tuple[str, str]:
+            return model_provider()[0], model_name
+
+        ctx.extra["model_provider"] = _child_model
     return ctx
 
 
@@ -502,6 +512,7 @@ async def _run_one_subagent(
     plugin_ui: Any = None,
     workspace: str | None = None,
     cwd_provider: Any = None,
+    model_provider: Any = None,
     on_update: Callable[[], None] | None = None,
 ) -> tuple[str, str | None]:
     """Run a single sub-agent; return ``(final_content, fallback_used)``.
@@ -540,6 +551,8 @@ async def _run_one_subagent(
                 plugin_ui=plugin_ui,
                 workspace=workspace,
                 cwd_provider=cwd_provider,
+                model_provider=model_provider,
+                model_name=model_name,
             ),
             max_iterations=max_iterations,
         )
@@ -643,6 +656,8 @@ _AGENT_INJECT = [
     # session never scopes a sub-agent's memories to the previous project.
     "cwd_provider",
     "workspace",
+    # Media tools in the child ask which model reads their output.
+    "model_provider",
     # #174/F-01: the parent's middleware gate (permission, at minimum) is
     # handed to each sub-engine so a `deny`-level tool is refused from a
     # sub-agent exactly as it is from the parent, and the runtime
@@ -781,6 +796,7 @@ async def agent(
     plugin_ui: Any = None,
     workspace: str | None = None,
     cwd_provider: Any = None,
+    model_provider: Any = None,
     task_manager: TaskManager | None = None,
 ) -> str:
     """Delegate a self-contained task to a fresh sub-agent (clean context).
@@ -828,6 +844,7 @@ async def agent(
                 plugin_ui=plugin_ui,
                 workspace=workspace,
                 cwd_provider=cwd_provider,
+                model_provider=model_provider,
             ),
             model=model or default_model,
             timeout_note=timeout_note,
@@ -857,6 +874,7 @@ async def agent(
             plugin_ui=plugin_ui,
             workspace=workspace,
             cwd_provider=cwd_provider,
+            model_provider=model_provider,
         )
     finally:
         _progress_notify(on_subagent_progress, None)
@@ -889,6 +907,7 @@ async def agents(
     plugin_ui: Any = None,
     workspace: str | None = None,
     cwd_provider: Any = None,
+    model_provider: Any = None,
     task_manager: TaskManager | None = None,
 ) -> str:
     """Delegate several independent tasks to parallel sub-agents.
@@ -940,6 +959,7 @@ async def agents(
                 plugin_ui=plugin_ui,
                 workspace=workspace,
                 cwd_provider=cwd_provider,
+                model_provider=model_provider,
             ),
             model=effective_model,
             timeout_note=timeout_note,
@@ -979,6 +999,8 @@ async def agents(
                         plugin_ui=plugin_ui,
                         workspace=workspace,
                         cwd_provider=cwd_provider,
+                        model_provider=model_provider,
+                        model_name=model_name,
                     ),
                     max_iterations=max_iterations,
                 )

@@ -1,3 +1,8 @@
+import os
+import time
+import importlib
+from pathlib import Path
+
 import pytest
 
 from phoson_llm import capabilities
@@ -18,11 +23,22 @@ def _run(path, provider=None):
     return view_media.handler({"path": str(path)}, AgentContext(extra=extra))
 
 
+def _module():
+    # ``phoson_cli.tools.view_media`` is shadowed by the tool of the same name
+    return importlib.import_module("phoson_cli.tools.view_media")
+
+
 @pytest.fixture(autouse=True)
-def _clean_registry():
+def _clean_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(_module(), "_MEDIA_CACHE_DIR", tmp_path / "media-cache")
     capabilities.registry.clear()
     yield
     capabilities.registry.clear()
+
+
+def _bytes_of(block) -> bytes:
+    path = block.source.removeprefix("file://")
+    return Path(path).read_bytes()
 
 
 def test_view_media_is_registered_and_replaces_view_image() -> None:
@@ -63,7 +79,8 @@ def test_each_media_type_becomes_its_block(tmp_path, name, block_type, need) -> 
     assert isinstance(result, MediaToolResult)
     assert name in result.text and need in result.text
     assert isinstance(result.media, block_type)
-    assert result.media.source == f"file://{f}"
+    assert _bytes_of(result.media) == b"\x00\x01"
+    assert result.media.source.endswith(name)  # the original name survives
 
 
 def test_image_keeps_its_media_type_and_documents_their_name(tmp_path) -> None:
@@ -122,3 +139,106 @@ def test_pdfs_are_never_gated_on_openrouter(tmp_path) -> None:
     pdf = tmp_path / "r.pdf"
     pdf.write_bytes(b"%PDF-1.4")
     assert isinstance(_run(pdf, lambda: ("openrouter", "g/text")), MediaToolResult)
+
+
+# ─── snapshot: the checked bytes are the sent bytes ──────────────────────────
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_path_swapped_for_a_symlink_afterwards_sends_the_checked_bytes(
+    tmp_path,
+) -> None:
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG-original")
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"-----BEGIN PRIVATE KEY-----")
+
+    result = _run(shot)
+
+    shot.unlink()  # after the permission check and the tool call...
+    shot.symlink_to(secret)  # ...the path now leads to a credential
+    assert result.media.source != f"file://{shot}"
+    assert _bytes_of(result.media) == b"\x89PNG-original"
+    from phoson_llm.utils import load_file_as_base64
+
+    sent = load_file_as_base64(result.media.source.removeprefix("file://"))
+    assert sent is not None and "UFJJVkFURSBLRVk" not in sent  # b64 of the secret
+
+
+@pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW is POSIX only")
+def test_the_snapshot_refuses_a_symlink_at_open_time(tmp_path) -> None:
+    _snapshot = _module()._snapshot
+
+    real = tmp_path / "real.png"
+    real.write_bytes(b"x")
+    link = tmp_path / "link.png"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        _snapshot(link)
+
+
+def test_snapshots_are_deduplicated_and_private(tmp_path) -> None:
+    a = tmp_path / "a.png"
+    b = tmp_path / "b.png"
+    a.write_bytes(b"same")
+    b.write_bytes(b"same")
+    first, second = _run(a), _run(b)
+    assert Path(first.media.source[7:]).parent == Path(second.media.source[7:]).parent
+    if os.name != "nt":
+        folder = Path(first.media.source[7:]).parent
+        assert oct(folder.stat().st_mode & 0o777) == "0o700"
+        assert oct(Path(first.media.source[7:]).stat().st_mode & 0o777) == "0o600"
+        assert oct(folder.parent.stat().st_mode & 0o777) == "0o700"
+
+
+def test_stale_snapshots_are_pruned(tmp_path) -> None:
+    view_media = _module()
+    old = tmp_path / "media-cache" / "deadbeef"
+    old.mkdir(parents=True)
+    (old / "old.png").write_bytes(b"old")
+    ancient = time.time() - view_media._MEDIA_CACHE_TTL_S - 60
+    os.utime(old, (ancient, ancient))
+    keep = tmp_path / "new.png"
+    keep.write_bytes(b"new")
+    _run(keep)
+    assert not old.exists()
+
+
+def test_the_model_refusal_happens_before_anything_is_copied(tmp_path) -> None:
+    capabilities.set_capabilities("openrouter", "g/text", [])
+    png = tmp_path / "a.png"
+    png.write_bytes(b"x")
+    assert isinstance(_run(png, lambda: ("openrouter", "g/text")), str)
+    assert not (tmp_path / "media-cache").exists()
+
+
+# ─── sub-agents judge media against their own model ──────────────────────────
+
+
+def test_a_child_context_carries_its_own_attempt_model() -> None:
+    from phoson_cli.tools.subagent import _subagent_context
+
+    parent = lambda: ("openrouter", "parent/model")  # noqa: E731
+    ctx = _subagent_context(
+        safe_mode=False,
+        bash_confirmation=None,
+        plugin_ui=None,
+        model_provider=parent,
+        model_name="child/fallback",
+    )
+    assert ctx.extra["model_provider"]() == ("openrouter", "child/fallback")
+
+
+def test_a_child_without_a_parent_provider_stays_permissive() -> None:
+    from phoson_cli.tools.subagent import _subagent_context
+
+    ctx = _subagent_context(
+        safe_mode=False, bash_confirmation=None, plugin_ui=None, model_name="m"
+    )
+    assert "model_provider" not in ctx.extra
+
+
+def test_the_agent_tools_inject_the_parent_model_provider() -> None:
+    from phoson_cli.tools.subagent import _AGENT_INJECT, _AGENTS_INJECT
+
+    assert "model_provider" in _AGENT_INJECT and "model_provider" in _AGENTS_INJECT

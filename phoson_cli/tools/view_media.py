@@ -10,6 +10,10 @@ modalities are known (OpenRouter's catalog) and it cannot read the file, the
 tool says so instead of sending a request the provider would reject.
 """
 
+import os
+import stat
+import time
+import hashlib
 from pathlib import Path
 from collections.abc import Callable
 
@@ -37,8 +41,71 @@ MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES
 
 ModelProvider = Callable[[], tuple[str, str]]
 
+#: Where validated copies live (private to the user; ``.phoson`` is also on the
+#: permission guard's sensitive-path list, so an agent cannot edit it silently).
+_MEDIA_CACHE_DIR = Path("~/.phoson/media")
+_MEDIA_CACHE_TTL_S = 30 * 24 * 3600.0
 
-def _block_for(path: Path, suffix: str) -> MediaBlock:
+
+def _cache_dir() -> Path:
+    return _MEDIA_CACHE_DIR.expanduser()
+
+
+def _prune(root: Path) -> None:
+    """Drop snapshots nobody has touched for 30 days (best effort)."""
+    cutoff = time.time() - _MEDIA_CACHE_TTL_S
+    try:
+        for entry in root.iterdir():
+            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                for child in entry.iterdir():
+                    child.unlink(missing_ok=True)
+                entry.rmdir()
+    except OSError:
+        pass
+
+
+def _snapshot(path: Path) -> tuple[Path, int]:
+    """Read ``path`` once and keep a private copy; return ``(copy, size)``.
+
+    The model's request is built from the block, possibly many turns later,
+    so a path that was checked now must not be able to point somewhere else
+    then (a symlink to a credential file swapped in after the permission
+    check). The file is opened once without following symlinks, validated on
+    the *descriptor* (regular file, within the size cap), read with a bound,
+    and the block points at a copy only this user can reach. A copy, not a
+    ``data:`` URL: sessions keep storing a path instead of megabytes of base64.
+
+    Raises:
+        OSError / ValueError: the file vanished, is not a regular file, is a
+            symlink now, or is over the cap.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Not a regular file: {path.name}")
+        if info.st_size > MAX_ATTACHMENT_BYTES:
+            raise ValueError("too large")
+        data = handle.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise ValueError("too large")
+
+    root = _cache_dir()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _prune(root)
+    folder = root / hashlib.sha256(data).hexdigest()[:32]
+    folder.mkdir(exist_ok=True, mode=0o700)
+    copy = folder / Path(path.name).name  # the original name, nothing else
+    if not copy.exists():
+        partial = copy.with_name(copy.name + ".part")
+        partial.write_bytes(data)
+        partial.chmod(0o600)
+        os.replace(partial, copy)
+    os.utime(folder)  # a medium still in use is not pruned
+    return copy, len(data)
+
+
+def _block_for(path: Path, suffix: str, name: str) -> MediaBlock:
     source = f"file://{path}"
     mime = _suffix_to_mime(suffix)
     if suffix in IMAGE_EXTS:
@@ -47,7 +114,7 @@ def _block_for(path: Path, suffix: str) -> MediaBlock:
         return AudioBlock(source=source, format=suffix[1:])
     if suffix in VIDEO_EXTS:
         return VideoBlock(source=source)
-    return DocumentBlock(source=source, media_type=mime, filename=path.name)
+    return DocumentBlock(source=source, media_type=mime, filename=name)
 
 
 def _unsupported_by_model(
@@ -104,9 +171,20 @@ def _view_media(
     if refusal:
         return refusal
 
+    try:
+        copy, size = _snapshot(p)
+    except ValueError as exc:
+        if str(exc) == "too large":
+            return (
+                f"File too large (max {MAX_ATTACHMENT_BYTES / 1_048_576:.0f}MB): {path}"
+            )
+        return str(exc)
+    except OSError as exc:
+        return f"Cannot read {path}: {exc.strerror or exc}"
+
     return MediaToolResult(
         text=f"Viewing {need}: {p.name} ({size} bytes)",
-        media=_block_for(p, suffix),
+        media=_block_for(copy, suffix, p.name),
     )
 
 
