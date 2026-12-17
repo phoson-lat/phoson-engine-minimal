@@ -834,8 +834,31 @@ def render_peer_wake_turn(
     return Group(*items)
 
 
+#: Goal status notices (``phoson_cli.goals``) open ``<glyph> Goal <id> …``.
+_GOAL_NOTICE_COLORS: Final = {"✓": "ok", "◌": "accent", "⏸": "warn", "■": "warn"}
+
+
+def _render_goal_notice(message: str, theme: Theme) -> Text | None:
+    """Styled goal status line, or ``None`` when ``message`` is not one."""
+    glyph = message[:1]
+    color_name = _GOAL_NOTICE_COLORS.get(glyph)
+    if color_name is None or not message[1:].startswith(" Goal "):
+        return None
+    color = getattr(theme, color_name)
+    head, sep, tail = message[2:].partition(" · ")
+    line = Text("  ")
+    line.append(f"{glyph} ", style=f"bold {color}".strip())
+    line.append(head, style=f"bold {color}".strip())
+    if sep:
+        line.append(f" · {tail}", style=theme.muted)
+    return line
+
+
 def render_notice(kind: str, message: str, theme: Theme) -> Text:
     """Render an info/warn/error status line (see ``AgentEventSink.notify``)."""
+    goal_line = _render_goal_notice(message, theme)
+    if goal_line is not None:
+        return goal_line
     if kind == "warn":
         return Text(f"  ⚠ {message}", style=theme.warn)
     if kind == "error":

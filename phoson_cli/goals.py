@@ -42,6 +42,13 @@ _LOGGER = logging.getLogger(__name__)
 COMPLETE_MARKER = "GOAL_COMPLETE:"
 BLOCKED_MARKER = "GOAL_BLOCKED:"
 
+#: Leading glyph of a goal status notice; ``formatting.render_notice`` colours
+#: the line from it (done=ok, review=accent, paused/stopped=warn).
+GLYPH_DONE = "✓"
+GLYPH_REVIEW = "◌"
+GLYPH_PAUSED = "⏸"
+GLYPH_STOPPED = "■"
+
 GoalStatus = Literal["active", "paused", "blocked", "achieved", "stopped", "exhausted"]
 _TERMINAL = frozenset({"achieved", "stopped", "exhausted"})
 
@@ -392,8 +399,8 @@ class GoalManager:
             self.pause(goal.id, "interrupted by the user")
             self._say(
                 "info",
-                f"Goal [{goal.id}] paused (turn interrupted). "
-                "/goal resume to continue.",
+                f"{GLYPH_PAUSED} Goal {goal.id} · paused, turn interrupted "
+                "— /goal resume to continue",
             )
             return
         if status != "done":
@@ -402,8 +409,8 @@ class GoalManager:
                 self.pause(goal.id, f"{goal.consecutive_errors} turns failed in a row")
                 self._say(
                     "warn",
-                    f"Goal [{goal.id}] paused after repeated errors. "
-                    "/goal resume to retry.",
+                    f"{GLYPH_PAUSED} Goal {goal.id} · paused after repeated "
+                    "errors — /goal resume to retry",
                 )
                 return
             delay = min(
@@ -428,14 +435,15 @@ class GoalManager:
             self._save()
             self._say(
                 "warn",
-                f"Goal [{goal.id}] blocked: {goal.note}. Reply, then /goal resume.",
+                f"{GLYPH_PAUSED} Goal {goal.id} · blocked: {goal.note} "
+                "— reply, then /goal resume",
             )
             return
 
         reason = self._budget_exhausted(goal)
         if reason:
             self._finish(goal, "exhausted", reason)
-            self._say("warn", f"Goal [{goal.id}] stopped: {reason}.")
+            self._say("warn", f"{GLYPH_STOPPED} Goal {goal.id} · stopped, {reason}")
             return
 
         claimed = _marker_text(report, COMPLETE_MARKER)
@@ -476,15 +484,10 @@ class GoalManager:
         goal.phase = "reviewing"
         goal.wake_text = ""
         self._save()
+        what = "completion claimed" if claimed else f"checkpoint at turn {goal.turns}"
         self._say(
             "info",
-            f"Goal [{goal.id}] — "
-            + (
-                "completion claimed"
-                if claimed
-                else f"checkpoint after {goal.turns} turns"
-            )
-            + ": reviewer verifying…",
+            f"{GLYPH_REVIEW} Goal {goal.id} · {what} — reviewer verifying…",
         )
         try:
             task = asyncio.get_running_loop().create_task(
@@ -533,8 +536,9 @@ class GoalManager:
             self._finish(goal, "achieved", "approved by the reviewer")
             self._say(
                 "info",
-                f"Goal [{goal.id}] achieved after {goal.turns} turns "
-                "— reviewer approved.",
+                f"{GLYPH_DONE} Goal {goal.id} achieved · "
+                f"{goal.turns} turn{'s' if goal.turns != 1 else ''} · "
+                "reviewer approved",
             )
             return
         if verdict is False and claimed:
@@ -546,8 +550,8 @@ class GoalManager:
                 self._save()
                 self._say(
                     "warn",
-                    f"Goal [{goal.id}] paused: {goal.note}. "
-                    "Review it, then /goal resume.",
+                    f"{GLYPH_PAUSED} Goal {goal.id} · paused, {goal.note} "
+                    "— review it, then /goal resume",
                 )
                 return
         goal.next_at = now + PACE_SECONDS

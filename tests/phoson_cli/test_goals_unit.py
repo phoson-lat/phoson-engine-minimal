@@ -322,3 +322,32 @@ def test_goal_messages_do_not_become_session_titles() -> None:
     from phoson_cli.session_titles import SessionTitler
 
     assert "[GOAL]" in SessionTitler._WAKE_TITLE_PREFIXES
+
+
+def test_goal_status_notices_are_styled_by_glyph() -> None:
+    from phoson_cli.theme import DARK
+    from phoson_cli.formatting import render_notice
+
+    done = render_notice("info", "✓ Goal ab12 achieved · 1 turn · approved", DARK)
+    assert done.plain == "  ✓ Goal ab12 achieved · 1 turn · approved"
+    assert any(span.style and "bold" in str(span.style) for span in done.spans)
+    # warn-level goal notices no longer get the generic ⚠ prefix
+    stopped = render_notice("warn", "■ Goal ab12 · stopped, turn limit", DARK)
+    assert "⚠" not in stopped.plain
+    # ordinary notices are untouched
+    assert render_notice("warn", "■ not a goal line", DARK).plain.startswith("  ⚠")
+
+
+@pytest.mark.asyncio
+async def test_notices_use_singular_and_glyphs(tmp_path) -> None:
+    async def reviewer(_prompt: str) -> str:
+        return "VERDICT: APPROVED"
+
+    mgr, notes = make(tmp_path, reviewer=reviewer)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)
+    await asyncio.gather(*mgr._reviews)
+    texts = [text for _lvl, text in notes]
+    assert texts[0].startswith("◌ Goal ") and "completion claimed" in texts[0]
+    assert texts[-1] == f"✓ Goal {goal.id} achieved · 1 turn · reviewer approved"
