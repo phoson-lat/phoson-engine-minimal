@@ -609,37 +609,37 @@ def _goal_block(goal: Goal) -> str:
     return text
 
 
+def _short(goal: Goal, limit: int = 100) -> str:
+    text = " ".join(goal.objective.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_MARKERS_HINT = f"`{COMPLETE_MARKER}` + evidence when done, `{BLOCKED_MARKER}` if stuck"
+
+
 def _first_prompt(goal: Goal) -> str:
+    # The only long goal message: later turns are one-liners.
     return (
-        "[GOAL] You have a long-running goal. Work on it autonomously over as "
-        "many turns as it takes; do not stop to ask for confirmation. You "
-        "will be re-activated after every turn.\n\n"
-        f"{_goal_block(goal)}\n\n"
-        "Protocol:\n"
-        f"- When the goal is fully achieved, end your reply with a line "
-        f"starting `{COMPLETE_MARKER}` followed by a summary and the evidence "
-        "(files changed, tests run, commands). An independent reviewer will "
-        "verify it against the real state of the project, so do not claim "
-        "completion early.\n"
-        f"- If you cannot go on without a human decision or access, end with "
-        f"`{BLOCKED_MARKER} <what you need>`.\n"
-        "- Otherwise just keep making concrete progress."
+        "[GOAL] Long-running goal: work autonomously over as many turns as it "
+        "takes, without asking for confirmation. You are re-activated after "
+        "every turn.\n"
+        f"{_goal_block(goal)}\n"
+        f"When fully achieved, end with a line `{COMPLETE_MARKER}` + summary and "
+        "evidence (files, tests, commands); an independent reviewer verifies it "
+        f"against the real project, so never claim early. If you need a human, "
+        f"end with `{BLOCKED_MARKER} <need>`."
     )
 
 
 def _continue_prompt(goal: Goal, *, retry: bool = False, resumed: bool = False) -> str:
     lead = (
-        "The previous turn failed; retry it."
+        "retry the failed turn"
         if retry
-        else "The goal was resumed; re-check the current state first."
+        else "resumed, re-check the current state"
         if resumed
-        else f"Continue (turn {goal.turns + 1})."
+        else f"turn {goal.turns + 1}"
     )
-    return (
-        f"[GOAL] {lead}\n{_goal_block(goal)}\n"
-        f"Keep going from where you left off. If it is truly done, end with "
-        f"`{COMPLETE_MARKER}` + evidence; if you need a human, `{BLOCKED_MARKER}`."
-    )
+    return f"[GOAL] Continue ({lead}): {_short(goal)} — {_MARKERS_HINT}."
 
 
 def _feedback_prompt(
@@ -647,20 +647,17 @@ def _feedback_prompt(
 ) -> str:
     if verdict is False and claimed:
         head = (
-            f"The independent reviewer REJECTED your completion claim "
-            f"({goal.rejections}/{goal.max_rejections})."
+            f"Reviewer REJECTED your completion claim "
+            f"({goal.rejections}/{goal.max_rejections})"
         )
     elif verdict is False:
-        head = (
-            f"Checkpoint review after {goal.turns} turns: the goal is not complete yet."
-        )
+        head = f"Checkpoint review at turn {goal.turns}: not complete yet"
     else:
-        head = "The reviewer gave no usable verdict; continue and re-verify your work."
+        head = "Reviewer gave no usable verdict; keep going and re-verify"
     return (
-        f"[GOAL] {head}\n\nReviewer feedback:\n{feedback or '(none)'}\n\n"
-        f"{_goal_block(goal)}\n"
-        f"Address the feedback, then end with `{COMPLETE_MARKER}` + evidence "
-        "when it is fixed."
+        f"[GOAL] {head}: {_short(goal)}\n"
+        f"Feedback:\n{feedback or '(none)'}\n"
+        f"Fix it, then {_MARKERS_HINT}."
     )
 
 
