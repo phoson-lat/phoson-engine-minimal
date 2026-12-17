@@ -83,6 +83,11 @@ class SessionFrontend:
         return self._controller.tasks
 
     @property
+    def goals(self):
+        """The session's long-running goals (see :mod:`phoson_cli.goals`)."""
+        return self._controller.goals
+
+    @property
     def config(self) -> PhosonConfig:
         return self._controller.config
 

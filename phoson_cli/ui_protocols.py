@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from phoson_agent import AgentEngine
     from phoson_agent.sessions import JsonlStorage, ConversationTree
 
+    from .goals import GoalManager
     from .tasks import TaskManager
     from .theme import Theme, ThemeRegistry
     from .config import PhosonConfig
@@ -207,6 +208,9 @@ class SessionPort(Protocol):
 
     @property
     def tasks(self) -> "TaskManager": ...
+
+    @property
+    def goals(self) -> "GoalManager": ...
 
     def new_session(self) -> None: ...
 

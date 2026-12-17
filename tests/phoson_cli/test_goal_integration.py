@@ -86,3 +86,31 @@ async def test_goal_pauses_when_turn_is_cancelled(tmp_path, monkeypatch) -> None
     finally:
         await controller.shutdown()
     assert "interrupted" in goal.note
+
+
+@pytest.mark.asyncio
+async def test_goal_command_works_through_session_frontend(tmp_path) -> None:
+    """The TUI hands the command handler a ``SessionFrontend`` (regression)."""
+    from types import SimpleNamespace
+
+    from phoson_cli.commands import CommandHandler, parse_command
+    from phoson_cli.session_frontend import SessionFrontend
+
+    controller, _sink = _controller(tmp_path)
+    frontend = SessionFrontend.__new__(SessionFrontend)
+    frontend._controller = controller
+    printed: list[str] = []
+    host = SimpleNamespace(
+        print_info=printed.append,
+        print_error=printed.append,
+    )
+    handler = CommandHandler(frontend, host=host)  # type: ignore[arg-type]
+
+    assert await handler.handle(parse_command("/goal write the report --turns 3"))
+    goal = controller.goals.active(controller.tree.session_id)
+    assert goal is not None and goal.max_turns == 3
+    assert any("started" in line for line in printed)
+
+    assert await handler.handle(parse_command("/goal status"))
+    assert await handler.handle(parse_command("/goal stop"))
+    assert goal.status == "stopped"
