@@ -55,6 +55,7 @@ from phoson_agent.middleware import is_env_context
 from phoson_agent.plugins.offload import RetentionPolicy
 from phoson_agent.plugins.summarizer import safe_cut_index
 
+from .goals import GoalManager
 from .tasks import (
     TaskManager,
     ToolDetacher,
@@ -345,6 +346,16 @@ class SessionController:
         # A finished task must reach the agent even while it sits idle: the
         # first task starts the (otherwise plugin-gated) wake loop.
         self._tasks.add_listener(lambda _task: self.start_monitor_wake_loop())
+
+        # Long-running goals (``/goal``): a wake provider that queues the next
+        # turn after each one and has an independent reviewer verify the work.
+        self._goals = GoalManager(
+            Path(config.sessions_dir).parent / "goals" / "goals.json",
+            reviewer=self._run_goal_review,
+            cost_fn=lambda: self._session.metrics.total_cost_usd,
+            notify=lambda level, text: self.sink.notify(level, text),
+            on_change=self._goals_changed,
+        )
 
         # Summarization middleware. The provider/model fields are kept in
         # sync with the active config every time ``_rebuild_engine`` runs;
@@ -854,9 +865,54 @@ class SessionController:
         """
         return self.detacher.detach_all()
 
+    @property
+    def goals(self) -> GoalManager:
+        """The long-running goals of this controller (``/goal``)."""
+        return self._goals
+
+    def _goals_changed(self) -> None:
+        """A goal changed: make sure the wake loop runs to drive it."""
+        try:
+            self.start_monitor_wake_loop()
+        except RuntimeError:  # no running loop (sync caller): next turn starts it
+            pass
+
+    async def _run_goal_review(self, prompt: str) -> str:
+        """Run the independent goal reviewer: a fresh, tool-limited sub-agent.
+
+        It shares nothing with the main conversation except the project on
+        disk. Tools are the read/search/run set (no write/patch, no nested
+        agents); the permission gate still applies to every call.
+        """
+        from .tools.subagent import _run_one_subagent
+
+        extra = self.engine.context.extra
+        available = extra.get("available_tools") or {}
+        names = ("read_file", "list_dir", "grep", "glob", "bash", "web_fetch")
+        tools = [available[name] for name in names if name in available]
+        model = self.subagent_model or self.current_model
+        text, _fallback = await _run_one_subagent(
+            task=prompt,
+            chat=self.chat,
+            selected_tools=tools,
+            model=model,
+            max_iterations=self.config.max_iterations,
+            timeout_seconds=3600,
+            fallback_model=self.current_model,
+            middlewares=extra.get("middlewares"),
+            safe_mode=bool(extra.get("safe_mode", False)),
+            bash_confirmation=extra.get("bash_confirmation"),
+            plugin_ui=extra.get("plugin_ui"),
+            workspace=extra.get("workspace"),
+            cwd_provider=extra.get("cwd_provider"),
+        )
+        return text
+
     def _wake_providers(self) -> list[Any]:
         """Loaded wake plugins plus the background-task manager."""
-        return [*getattr(self.engine, "_loaded_plugins", []), self.tasks]
+        providers = [*getattr(self.engine, "_loaded_plugins", []), self.tasks]
+        goals = self.__dict__.get("_goals")
+        return [*providers, goals] if goals is not None else providers
 
     def _session_cwd(self) -> str:
         """Working directory of the active session (scopes the monitors)."""
@@ -995,6 +1051,10 @@ class SessionController:
         self._warmup_task = None
         # Background tasks die with the session (sub-agents cannot resume).
         await self.tasks.shutdown()
+        # Goals stay on disk; an unfinished review is re-armed on next load.
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            await goals.aclose()
         # Let tracked housekeeping (old clients / plugins closing) finish, so
         # quitting right after a rebuild cannot leave MCP servers running.
         pending = list(self.__dict__.get("_background_jobs", ()))
@@ -1762,6 +1822,8 @@ class SessionController:
         resumes the providers a loop-less build could not start.
         """
         self._resume_wake_providers()
+        # ``__dict__``: partial controllers built without ``__init__`` (tests).
+        goals = self.__dict__.get("_goals")
         # Gate on the providers actually loaded, not on the ``enable_*``
         # flags: a wake plugin listed in ``[defaults].plugins`` (the wizard
         # and the desktop app load it that way) has its flag off, and the
@@ -1769,6 +1831,7 @@ class SessionController:
         if (
             not find_wake_plugins(list(getattr(self.engine, "_loaded_plugins", [])))
             and not self.tasks.tasks()
+            and not (goals is not None and goals.has_active())
         ):
             return
         if self._monitor_wake_task is not None and not self._monitor_wake_task.done():
@@ -1899,6 +1962,9 @@ class SessionController:
         plugins = list(getattr(self.engine, "_loaded_plugins", []))
         for notice in notify_turn_end(plugins, outcome):
             self.sink.notify("info", notice)
+        goals = self.__dict__.get("_goals")
+        if goals is not None:
+            goals.on_turn_end(outcome, self._session.tree.session_id)
 
     def monitor_status(self) -> str | None:
         """Short status string for active background providers, or ``None``.

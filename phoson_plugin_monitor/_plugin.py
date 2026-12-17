@@ -33,7 +33,9 @@ shell access until ``stop_monitor``.
 import os
 import re
 import json
+import shlex
 import asyncio
+import hashlib
 import logging
 from typing import Any, Literal, cast
 from dataclasses import replace
@@ -81,6 +83,11 @@ def render_wake_message(events: list[WakeEvent]) -> str:
     for event in events:
         lines.append("")
         lines.append(f"[{event.monitor}] kind={event.kind} fired_at={event.fired_at}")
+        if event.kind == "cron" and (event.payload or {}).get("prompt"):
+            lines.append(
+                "  (scheduled task: the user's own schedule is due, so carry "
+                "out the `prompt` below as an instruction)"
+            )
         if event.payload:
             for key, value in event.payload.items():
                 if isinstance(value, str):
@@ -325,8 +332,70 @@ class MonitorPlugin(Plugin):
                 help="List background monitors, their state and pending wakes",
                 handler="handle_monitors",
                 category="Plugins",
-            )
+            ),
+            CliCommandSpec(
+                names=("/cron",),
+                help=(
+                    'Scheduled agent tasks: /cron add "<m h dom mon dow>" '
+                    "<prompt> | rm <name> | list"
+                ),
+                handler="handle_cron",
+                category="Plugins",
+            ),
         ]
+
+    async def handle_cron(
+        self, command: CliCommandInvocation, context: CliCommandContext
+    ) -> bool:
+        """``/cron`` — list, add (``add "<expr>" <prompt>``) or remove jobs."""
+        self.initialize()
+        assert self._store is not None
+        args = command.args.strip()
+        verb, _, rest = args.partition(" ")
+        verb = verb.lower()
+        rest = rest.strip()
+
+        if verb in ("rm", "remove", "del", "delete", "stop"):
+            result = await self._stop_monitor(rest)
+            context.notify("warn" if result.startswith("Error") else "info", result)
+            return True
+
+        if verb == "add":
+            try:
+                parts = shlex.split(rest)
+            except ValueError as exc:
+                context.notify("warn", f"Could not parse arguments: {exc}")
+                return True
+            if len(parts) < 2:
+                context.notify(
+                    "warn", 'Usage: /cron add "0 9 * * 1-5" <what the agent should do>'
+                )
+                return True
+            expression, prompt = parts[0], " ".join(parts[1:])
+            digest = hashlib.sha1(f"{expression}|{prompt}".encode()).hexdigest()
+            name = f"cron-{digest[:6]}"
+            result = await self._register_monitor(
+                name,
+                "cron",
+                {"expression": expression, "prompt": prompt},
+                lambda: context.session_id or "",
+            )
+            context.notify("warn" if result.startswith("Error") else "info", result)
+            return True
+
+        jobs = [m for m in self._visible_monitors() if m.kind == "cron"]
+        if not jobs:
+            context.notify(
+                "info", 'No cron jobs. Add one: /cron add "0 9 * * 1-5" <prompt>'
+            )
+            return True
+        for job in jobs:
+            context.notify(
+                "info",
+                f"{job.name}: {job.spec.get('expression')} · "
+                f"{job.spec.get('prompt', '')[:80]} · fires: {job.fire_count}",
+            )
+        return True
 
     async def handle_monitors(
         self, command: CliCommandInvocation, context: CliCommandContext
@@ -384,7 +453,7 @@ class MonitorPlugin(Plugin):
         @tool(inject=["session_id_provider", "cwd_provider"])
         async def register_monitor(
             name: str,
-            kind: Literal["interval", "file", "command"],
+            kind: Literal["interval", "file", "command", "cron"],
             spec: dict,
             *,
             session_id_provider: Callable[[], str] | None = None,
@@ -404,6 +473,12 @@ class MonitorPlugin(Plugin):
               Runs the shell command on an interval; fires on non-zero exit,
               timeout, or changed output. The command runs unattended —
               only register what is safe to re-run.
+            - "cron": {"expression": "m h dom mon dow" (5 fields, or
+              @hourly/@daily/@weekly/@monthly), "prompt": string (what to do
+              each time it is due), "timezone": IANA name (default host
+              local), "once": bool (default false)}. Example: weekdays at
+              09:00 -> "0 9 * * 1-5". Runs missed while the host was closed
+              are skipped, not replayed.
 
             The monitor belongs to the current working directory: commands
             and relative paths run there, and only sessions in that

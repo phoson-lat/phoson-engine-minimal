@@ -1,0 +1,685 @@
+"""Long-running goals: keep the agent working until an independent reviewer agrees.
+
+``/goal <objective>`` hands the agent an objective it pursues across as many
+turns as it takes (hours, days, weeks). A :class:`GoalManager` belongs to one
+:class:`~phoson_cli.controller.SessionController` and is a *wake provider*
+(like :class:`~phoson_cli.tasks.TaskManager`): after every turn it queues the
+next one, and the controller's wake loop runs it as soon as the agent is idle.
+
+Protocol with the agent (plain text, no extra tool):
+
+- ``GOAL_COMPLETE: <summary + evidence>`` — the agent claims the goal is met;
+  an independent reviewer (a fresh, read-only-ish sub-agent that did not do
+  the work) verifies it. Approved → the goal is *achieved*; rejected → the
+  reviewer's feedback is sent back and work continues.
+- ``GOAL_BLOCKED: <reason>`` — a human decision/access is needed; the goal
+  pauses as *blocked*.
+- anything else — the agent is simply told to keep going.
+
+Guard rails: a periodic checkpoint review every ``review_every`` turns (also
+catches a goal that is done but never declared), budgets (turns, wall-clock
+hours, cost), exponential backoff on repeated errors, pause when the user
+interrupts a turn, and a cap on rejected completion claims before handing
+back to a human. State is persisted (atomic JSON) so goals survive restarts.
+
+This module has no UI or engine dependencies: the controller injects the
+reviewer, the cost reader and the notifier.
+"""
+
+import re
+import json
+import time
+import uuid
+import asyncio
+import logging
+from typing import Any, Literal
+from pathlib import Path
+from dataclasses import field, asdict, dataclass
+from collections.abc import Callable, Awaitable
+
+_LOGGER = logging.getLogger(__name__)
+
+COMPLETE_MARKER = "GOAL_COMPLETE:"
+BLOCKED_MARKER = "GOAL_BLOCKED:"
+
+GoalStatus = Literal["active", "paused", "blocked", "achieved", "stopped", "exhausted"]
+_TERMINAL = frozenset({"achieved", "stopped", "exhausted"})
+
+DEFAULT_MAX_TURNS = 500
+DEFAULT_REVIEW_EVERY = 10
+DEFAULT_MAX_REJECTIONS = 5
+#: Consecutive failed turns before the goal pauses for a human.
+MAX_CONSECUTIVE_ERRORS = 5
+#: Pause between two goal turns, so an instantly-finishing turn never spins.
+PACE_SECONDS = 2.0
+_BACKOFF_BASE_SECONDS = 30.0
+_BACKOFF_MAX_SECONDS = 600.0
+_REPORT_CHARS = 6000
+_FEEDBACK_CHARS = 4000
+_HISTORY_KEEP = 20
+
+_VERDICT_RE = re.compile(r"^\s*\**VERDICT:\s*(APPROVED|REJECTED)\b", re.I | re.M)
+
+
+@dataclass
+class Goal:
+    """One goal and everything needed to resume it after a restart."""
+
+    id: str
+    objective: str
+    session_id: str
+    cwd: str = ""
+    criteria: str = ""
+    status: str = "active"
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    turns: int = 0
+    turns_since_review: int = 0
+    rejections: int = 0
+    consecutive_errors: int = 0
+    max_turns: int = DEFAULT_MAX_TURNS
+    max_hours: float | None = None
+    max_cost_usd: float | None = None
+    review_every: int = DEFAULT_REVIEW_EVERY
+    max_rejections: int = DEFAULT_MAX_REJECTIONS
+    cost_baseline: float = 0.0
+    #: ``work`` (agent turns) or ``reviewing`` (a reviewer run is in flight).
+    phase: str = "work"
+    #: Text of the next wake; empty while a turn / review is in flight.
+    wake_text: str = ""
+    #: A wake was delivered and its turn has not ended yet.
+    in_flight: bool = False
+    next_at: float = 0.0
+    note: str = ""
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == "active"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in _TERMINAL
+
+    def summary_line(self, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        age = _format_age(now - self.created_at)
+        text = (
+            f"[{self.id}] {self.status} · {self.turns} turns · {age} · "
+            f"{self.objective[:70]}"
+        )
+        if self.note and self.status != "active":
+            text += f" — {self.note[:80]}"
+        return text
+
+
+@dataclass(frozen=True)
+class GoalWake:
+    """A delivered wake: the text that becomes the next user message."""
+
+    goal_id: str
+    text: str
+    #: Duck-typed by the controller's wake rendering (``monitor``/``kind``).
+    monitor: str = "goal"
+    kind: str = "goal"
+
+
+Reviewer = Callable[[str], Awaitable[str]]
+Notifier = Callable[[str, str], None]
+
+
+class GoalManager:
+    """Own the goals of one controller; implements the wake-provider protocol."""
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        reviewer: Reviewer | None = None,
+        cost_fn: Callable[[], float] | None = None,
+        notify: Notifier | None = None,
+        now: Callable[[], float] = time.time,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
+        self._path = path
+        self.reviewer = reviewer
+        self._cost_fn = cost_fn
+        self._notify = notify
+        self._now = now
+        self._on_change = on_change
+        self._goals: dict[str, Goal] = {}
+        self._reviews: set[asyncio.Task] = set()
+        self._load()
+
+    # ── persistence ───────────────────────────────────────────────────────
+
+    def _load(self) -> None:
+        if self._path is None or not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _LOGGER.warning("Could not read goals file %s", self._path, exc_info=True)
+            return
+        known = set(Goal.__dataclass_fields__)
+        for item in raw.get("goals", []) if isinstance(raw, dict) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                goal = Goal(**{k: v for k, v in item.items() if k in known})
+            except TypeError:
+                continue
+            self._recover(goal)
+            self._goals[goal.id] = goal
+
+    def _recover(self, goal: Goal) -> None:
+        """Re-arm a goal whose previous process died mid-turn or mid-review."""
+        if goal.status != "active":
+            return
+        if goal.phase == "reviewing" or (goal.in_flight and not goal.wake_text):
+            goal.phase = "work"
+            goal.in_flight = False
+            goal.wake_text = (
+                "The previous session ended while this goal was running. "
+                "Re-check the real state of the work, then continue; declare "
+                f"{COMPLETE_MARKER} only if it is truly done."
+            )
+            goal.next_at = 0.0
+
+    def _save(self) -> None:
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:  # noqa: BLE001 — a UI refresh must not lose state
+                _LOGGER.debug("goal on_change failed", exc_info=True)
+        if self._path is None:
+            return
+        payload = {"goals": [asdict(g) for g in self._goals.values()]}
+        tmp = self._path.with_suffix(".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+            tmp.replace(self._path)
+        except OSError:
+            _LOGGER.warning("Could not save goals to %s", self._path, exc_info=True)
+
+    def _say(self, level: str, text: str) -> None:
+        if self._notify is not None:
+            try:
+                self._notify(level, text)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("goal notify failed", exc_info=True)
+
+    # ── queries ───────────────────────────────────────────────────────────
+
+    def goals(self, cwd: str | None = None) -> list[Goal]:
+        found = [g for g in self._goals.values() if cwd is None or g.cwd == cwd]
+        return sorted(found, key=lambda g: g.created_at)
+
+    def get(self, goal_id: str) -> Goal | None:
+        goal_id = goal_id.strip().lstrip("#")
+        if goal_id in self._goals:
+            return self._goals[goal_id]
+        matches = [g for gid, g in self._goals.items() if gid.startswith(goal_id)]
+        return matches[0] if len(matches) == 1 and goal_id else None
+
+    def active(self, session_id: str | None = None) -> Goal | None:
+        for goal in self._goals.values():
+            if goal.is_active and (session_id is None or goal.session_id == session_id):
+                return goal
+        return None
+
+    def has_active(self) -> bool:
+        return any(g.is_active for g in self._goals.values())
+
+    # ── lifecycle ─────────────────────────────────────────────────────────
+
+    def create(
+        self,
+        objective: str,
+        session_id: str,
+        cwd: str = "",
+        *,
+        criteria: str = "",
+        max_turns: int | None = None,
+        max_hours: float | None = None,
+        max_cost_usd: float | None = None,
+        review_every: int | None = None,
+    ) -> Goal:
+        """Start a goal for ``session_id``.
+
+        Raises:
+            ValueError: Empty objective, or the session already has an
+                active goal.
+        """
+        objective = objective.strip()
+        if not objective:
+            raise ValueError("A goal needs an objective.")
+        existing = self.active(session_id)
+        if existing is not None:
+            raise ValueError(
+                f"Goal [{existing.id}] is already active in this session "
+                "(/goal stop it first)."
+            )
+        now = self._now()
+        goal = Goal(
+            id=uuid.uuid4().hex[:6],
+            objective=objective,
+            session_id=session_id,
+            cwd=cwd,
+            criteria=criteria.strip(),
+            created_at=now,
+            updated_at=now,
+            max_turns=max_turns or DEFAULT_MAX_TURNS,
+            max_hours=max_hours,
+            max_cost_usd=max_cost_usd,
+            review_every=DEFAULT_REVIEW_EVERY if review_every is None else review_every,
+            cost_baseline=self._cost(),
+        )
+        goal.wake_text = _first_prompt(goal)
+        self._goals[goal.id] = goal
+        self._save()
+        return goal
+
+    def _finish(self, goal: Goal, status: str, note: str = "") -> None:
+        goal.status = status
+        goal.note = note
+        goal.phase = "work"
+        goal.wake_text = ""
+        goal.in_flight = False
+        goal.updated_at = self._now()
+        self._save()
+
+    def stop(self, goal_id: str) -> Goal | None:
+        goal = self.get(goal_id)
+        if goal is None or goal.is_terminal:
+            return goal
+        self._finish(goal, "stopped", "stopped by the user")
+        return goal
+
+    def pause(self, goal_id: str, note: str = "paused by the user") -> Goal | None:
+        goal = self.get(goal_id)
+        if goal is None or not goal.is_active:
+            return goal
+        goal.status = "paused"
+        goal.note = note
+        goal.wake_text = ""
+        goal.updated_at = self._now()
+        self._save()
+        return goal
+
+    def resume(self, goal_id: str, session_id: str | None = None) -> Goal | None:
+        """Reactivate a paused/blocked goal (optionally rebinding the session).
+
+        Returns ``None`` for an unknown id.
+
+        Raises:
+            ValueError: The goal is finished, or the session has another
+                active goal.
+        """
+        goal = self.get(goal_id)
+        if goal is None:
+            return None
+        if goal.is_terminal:
+            raise ValueError(f"Goal [{goal.id}] is {goal.status}; start a new one.")
+        target = session_id or goal.session_id
+        other = self.active(target)
+        if other is not None and other.id != goal.id:
+            raise ValueError(f"Goal [{other.id}] is already active in this session.")
+        goal.session_id = target
+        goal.status = "active"
+        goal.note = ""
+        goal.phase = "work"
+        goal.in_flight = False
+        goal.consecutive_errors = 0
+        goal.next_at = 0.0
+        goal.wake_text = _continue_prompt(goal, resumed=True)
+        goal.updated_at = self._now()
+        self._save()
+        return goal
+
+    # ── wake-provider protocol ────────────────────────────────────────────
+
+    def _due(self, session_id: str | None) -> list[Goal]:
+        now = self._now()
+        return [
+            g
+            for g in self._goals.values()
+            if g.is_active
+            and g.phase == "work"
+            and g.wake_text
+            and g.next_at <= now
+            and (session_id is None or g.session_id == session_id)
+        ]
+
+    def pending_wakes(self, session_id: str | None = None) -> list[GoalWake]:
+        return [GoalWake(g.id, g.wake_text) for g in self._due(session_id)]
+
+    def drain_pending_wakes(self, session_id: str | None = None) -> list[GoalWake]:
+        wakes = []
+        for goal in self._due(session_id):
+            wakes.append(GoalWake(goal.id, goal.wake_text))
+            goal.wake_text = ""
+            goal.in_flight = True
+        if wakes:
+            self._save()
+        return wakes
+
+    def render_wake_message(self, events: list[GoalWake]) -> str:
+        return "\n\n".join(event.text for event in events)
+
+    def monitor_status(self) -> str | None:
+        goal = self.active()
+        if goal is None:
+            return None
+        return f"🎯 goal {goal.turns}t" + (
+            " (review)" if goal.phase == "reviewing" else ""
+        )
+
+    # ── turn end: decide what happens next ────────────────────────────────
+
+    def on_turn_end(self, outcome: Any, session_id: str) -> None:
+        """Called by the controller after every turn of ``session_id``."""
+        goal = self.active(session_id)
+        if goal is None or goal.phase != "work":
+            return
+        now = self._now()
+        status = getattr(outcome, "status", "")
+        goal.in_flight = False
+        goal.updated_at = now
+
+        if status == "cancelled":
+            self.pause(goal.id, "interrupted by the user")
+            self._say(
+                "info",
+                f"Goal [{goal.id}] paused (turn interrupted). "
+                "/goal resume to continue.",
+            )
+            return
+        if status != "done":
+            goal.consecutive_errors += 1
+            if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                self.pause(goal.id, f"{goal.consecutive_errors} turns failed in a row")
+                self._say(
+                    "warn",
+                    f"Goal [{goal.id}] paused after repeated errors. "
+                    "/goal resume to retry.",
+                )
+                return
+            delay = min(
+                _BACKOFF_BASE_SECONDS * 2 ** (goal.consecutive_errors - 1),
+                _BACKOFF_MAX_SECONDS,
+            )
+            goal.next_at = now + delay
+            goal.wake_text = _continue_prompt(goal, retry=True)
+            self._save()
+            return
+
+        goal.consecutive_errors = 0
+        goal.turns += 1
+        goal.turns_since_review += 1
+        report = (getattr(outcome, "final_content", None) or "").strip()
+
+        blocked = _marker_text(report, BLOCKED_MARKER)
+        if blocked is not None:
+            goal.status = "blocked"
+            goal.note = blocked[:300] or "the agent asked for help"
+            goal.wake_text = ""
+            self._save()
+            self._say(
+                "warn",
+                f"Goal [{goal.id}] blocked: {goal.note}. Reply, then /goal resume.",
+            )
+            return
+
+        reason = self._budget_exhausted(goal)
+        if reason:
+            self._finish(goal, "exhausted", reason)
+            self._say("warn", f"Goal [{goal.id}] stopped: {reason}.")
+            return
+
+        claimed = _marker_text(report, COMPLETE_MARKER)
+        periodic = (
+            bool(goal.review_every) and goal.turns_since_review >= goal.review_every
+        )
+        if (claimed is not None or periodic) and self.reviewer is not None:
+            self._start_review(goal, report, claimed is not None)
+            return
+
+        goal.next_at = now + PACE_SECONDS
+        goal.wake_text = _continue_prompt(goal)
+        self._save()
+
+    def _budget_exhausted(self, goal: Goal) -> str:
+        if goal.turns >= goal.max_turns:
+            return f"reached the turn limit ({goal.max_turns})"
+        if goal.max_hours is not None:
+            if self._now() - goal.created_at >= goal.max_hours * 3600:
+                return f"reached the time limit ({goal.max_hours:g} h)"
+        if goal.max_cost_usd is not None:
+            spent = max(0.0, self._cost() - goal.cost_baseline)
+            if spent >= goal.max_cost_usd:
+                return f"reached the cost limit (${goal.max_cost_usd:g})"
+        return ""
+
+    def _cost(self) -> float:
+        if self._cost_fn is None:
+            return 0.0
+        try:
+            return float(self._cost_fn())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    # ── review ────────────────────────────────────────────────────────────
+
+    def _start_review(self, goal: Goal, report: str, claimed: bool) -> None:
+        goal.phase = "reviewing"
+        goal.wake_text = ""
+        self._save()
+        self._say(
+            "info",
+            f"Goal [{goal.id}] — "
+            + (
+                "completion claimed"
+                if claimed
+                else f"checkpoint after {goal.turns} turns"
+            )
+            + ": reviewer verifying…",
+        )
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self._review(goal, report, claimed), name=f"goal:{goal.id}:review"
+            )
+        except RuntimeError:  # no loop (sync caller): skip the review, keep going
+            goal.phase = "work"
+            goal.wake_text = _continue_prompt(goal)
+            self._save()
+            return
+        self._reviews.add(task)
+        task.add_done_callback(self._reviews.discard)
+
+    async def _review(self, goal: Goal, report: str, claimed: bool) -> None:
+        assert self.reviewer is not None
+        verdict: bool | None = None
+        feedback = ""
+        try:
+            text = await self.reviewer(_review_prompt(goal, report, claimed))
+            verdict, feedback = parse_verdict(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — a failed review is not a verdict
+            _LOGGER.warning("Goal review failed", exc_info=True)
+            feedback = f"the reviewer could not run ({exc})"
+        if not goal.is_active or goal.phase != "reviewing":
+            return  # stopped/paused while the reviewer worked
+        now = self._now()
+        goal.phase = "work"
+        goal.updated_at = now
+        goal.turns_since_review = 0
+        goal.history = [
+            *goal.history,
+            {
+                "at": now,
+                "turn": goal.turns,
+                "claimed": claimed,
+                "verdict": {True: "approved", False: "rejected", None: "inconclusive"}[
+                    verdict
+                ],
+                "feedback": feedback[:1000],
+            },
+        ][-_HISTORY_KEEP:]
+
+        if verdict is True:
+            self._finish(goal, "achieved", "approved by the reviewer")
+            self._say(
+                "info",
+                f"Goal [{goal.id}] achieved after {goal.turns} turns "
+                "— reviewer approved.",
+            )
+            return
+        if verdict is False and claimed:
+            goal.rejections += 1
+            if goal.rejections >= goal.max_rejections:
+                goal.status = "paused"
+                goal.note = f"reviewer rejected {goal.rejections} completion claims"
+                goal.wake_text = ""
+                self._save()
+                self._say(
+                    "warn",
+                    f"Goal [{goal.id}] paused: {goal.note}. "
+                    "Review it, then /goal resume.",
+                )
+                return
+        goal.next_at = now + PACE_SECONDS
+        goal.wake_text = _feedback_prompt(goal, verdict, claimed, feedback)
+        self._save()
+
+    async def aclose(self) -> None:
+        """Cancel in-flight reviews; their goals are re-armed on next load."""
+        for task in list(self._reviews):
+            task.cancel()
+        for task in list(self._reviews):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+
+# ── pure helpers ──────────────────────────────────────────────────────────
+
+
+def parse_verdict(text: str) -> tuple[bool | None, str]:
+    """``(approved, feedback)`` from a reviewer reply; ``None`` if unparseable.
+
+    The last ``VERDICT: APPROVED|REJECTED`` line wins; everything before it
+    is the reviewer's analysis (kept as feedback).
+    """
+    matches = list(_VERDICT_RE.finditer(text or ""))
+    if not matches:
+        return None, (text or "").strip()[-_FEEDBACK_CHARS:]
+    last = matches[-1]
+    body = (text[: last.start()] + text[last.end() :]).strip()
+    return last.group(1).upper() == "APPROVED", body[-_FEEDBACK_CHARS:]
+
+
+def _marker_text(report: str, marker: str) -> str | None:
+    """Text after ``marker`` when a line of ``report`` starts with it."""
+    for index, line in enumerate(report.splitlines()):
+        stripped = line.strip().lstrip("*_`# ").strip()
+        if stripped.upper().startswith(marker):
+            rest = stripped[len(marker) :].strip()
+            tail = "\n".join(report.splitlines()[index + 1 :]).strip()
+            return (rest + ("\n" + tail if tail else "")).strip()
+    return None
+
+
+def _format_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds >= 86400:
+        return f"{seconds // 86400}d{(seconds % 86400) // 3600}h"
+    if seconds >= 3600:
+        return f"{seconds // 3600}h{(seconds % 3600) // 60}m"
+    return f"{seconds // 60}m"
+
+
+def _goal_block(goal: Goal) -> str:
+    text = f"Goal: {goal.objective}"
+    if goal.criteria:
+        text += f"\nAcceptance criteria: {goal.criteria}"
+    return text
+
+
+def _first_prompt(goal: Goal) -> str:
+    return (
+        "[GOAL] You have a long-running goal. Work on it autonomously over as "
+        "many turns as it takes; do not stop to ask for confirmation. You "
+        "will be re-activated after every turn.\n\n"
+        f"{_goal_block(goal)}\n\n"
+        "Protocol:\n"
+        f"- When the goal is fully achieved, end your reply with a line "
+        f"starting `{COMPLETE_MARKER}` followed by a summary and the evidence "
+        "(files changed, tests run, commands). An independent reviewer will "
+        "verify it against the real state of the project, so do not claim "
+        "completion early.\n"
+        f"- If you cannot go on without a human decision or access, end with "
+        f"`{BLOCKED_MARKER} <what you need>`.\n"
+        "- Otherwise just keep making concrete progress."
+    )
+
+
+def _continue_prompt(goal: Goal, *, retry: bool = False, resumed: bool = False) -> str:
+    lead = (
+        "The previous turn failed; retry it."
+        if retry
+        else "The goal was resumed; re-check the current state first."
+        if resumed
+        else f"Continue (turn {goal.turns + 1})."
+    )
+    return (
+        f"[GOAL] {lead}\n{_goal_block(goal)}\n"
+        f"Keep going from where you left off. If it is truly done, end with "
+        f"`{COMPLETE_MARKER}` + evidence; if you need a human, `{BLOCKED_MARKER}`."
+    )
+
+
+def _feedback_prompt(
+    goal: Goal, verdict: bool | None, claimed: bool, feedback: str
+) -> str:
+    if verdict is False and claimed:
+        head = (
+            f"The independent reviewer REJECTED your completion claim "
+            f"({goal.rejections}/{goal.max_rejections})."
+        )
+    elif verdict is False:
+        head = (
+            f"Checkpoint review after {goal.turns} turns: the goal is not complete yet."
+        )
+    else:
+        head = "The reviewer gave no usable verdict; continue and re-verify your work."
+    return (
+        f"[GOAL] {head}\n\nReviewer feedback:\n{feedback or '(none)'}\n\n"
+        f"{_goal_block(goal)}\n"
+        f"Address the feedback, then end with `{COMPLETE_MARKER}` + evidence "
+        "when it is fixed."
+    )
+
+
+def _review_prompt(goal: Goal, report: str, claimed: bool) -> str:
+    why = (
+        "The agent claims the goal is complete."
+        if claimed
+        else "This is a periodic checkpoint: decide whether the goal is "
+        "already fully met and what is still missing."
+    )
+    return (
+        "You are an independent reviewer. You did NOT do this work and must "
+        "not trust the agent's own report: verify the real state of the "
+        "project with your tools (read files, search, run the tests or "
+        "commands that prove the goal). Do not modify any file.\n\n"
+        f"{_goal_block(goal)}\n\n{why}\n\n"
+        f"Agent's latest report:\n---\n{report[-_REPORT_CHARS:]}\n---\n\n"
+        "Reply with your findings. If something is missing or wrong, list "
+        "concrete, actionable items. END your reply with exactly one line: "
+        "`VERDICT: APPROVED` only if every part of the goal is met and "
+        "verified, otherwise `VERDICT: REJECTED`."
+    )

@@ -1,0 +1,272 @@
+"""Unit tests for the long-running goal manager (``/goal``)."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from phoson_cli.goals import (
+    PACE_SECONDS,
+    GoalManager,
+    parse_verdict,
+)
+
+SESSION = "sess-1"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def done(text: str = "working"):
+    return SimpleNamespace(status="done", final_content=text)
+
+
+def make(tmp_path, reviewer=None, clock=None, cost=None):
+    notes: list[tuple[str, str]] = []
+    mgr = GoalManager(
+        tmp_path / "goals.json",
+        reviewer=reviewer,
+        cost_fn=cost,
+        notify=lambda level, text: notes.append((level, text)),
+        now=clock or Clock(),
+    )
+    return mgr, notes
+
+
+def drain(mgr):
+    return mgr.drain_pending_wakes(SESSION)
+
+
+def test_create_queues_first_prompt_and_blocks_second_goal(tmp_path) -> None:
+    mgr, _ = make(tmp_path)
+    goal = mgr.create("ship the feature", SESSION, "/w", criteria="tests pass")
+    wakes = mgr.pending_wakes(SESSION)
+    assert [w.goal_id for w in wakes] == [goal.id]
+    assert "ship the feature" in wakes[0].text and "tests pass" in wakes[0].text
+    assert "GOAL_COMPLETE:" in wakes[0].text
+    with pytest.raises(ValueError):
+        mgr.create("another", SESSION)
+    with pytest.raises(ValueError):
+        mgr.create("  ", "other-session")
+    assert mgr.pending_wakes("other-session") == []
+
+
+def test_turn_end_queues_next_turn_after_pace(tmp_path) -> None:
+    clock = Clock()
+    mgr, _ = make(tmp_path, clock=clock)
+    goal = mgr.create("g", SESSION)
+    assert len(drain(mgr)) == 1
+    assert mgr.pending_wakes(SESSION) == []  # in flight: nothing re-queued
+    mgr.on_turn_end(done(), SESSION)
+    assert goal.turns == 1
+    assert mgr.pending_wakes(SESSION) == []  # paced
+    clock.t += PACE_SECONDS + 1
+    assert len(mgr.pending_wakes(SESSION)) == 1
+
+
+def test_blocked_marker_pauses_as_blocked(tmp_path) -> None:
+    mgr, notes = make(tmp_path)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("tried\nGOAL_BLOCKED: need the prod credentials"), SESSION)
+    assert goal.status == "blocked"
+    assert "credentials" in goal.note
+    assert mgr.pending_wakes(SESSION) == []
+    assert notes and notes[-1][0] == "warn"
+
+
+def test_cancelled_turn_pauses_and_resume_rearms(tmp_path) -> None:
+    mgr, _ = make(tmp_path)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(SimpleNamespace(status="cancelled"), SESSION)
+    assert goal.status == "paused"
+    assert mgr.resume(goal.id, SESSION) is goal
+    assert goal.status == "active" and len(mgr.pending_wakes(SESSION)) == 1
+
+
+def test_errors_back_off_then_pause(tmp_path) -> None:
+    clock = Clock()
+    mgr, _ = make(tmp_path, clock=clock)
+    goal = mgr.create("g", SESSION)
+    delays = []
+    for _ in range(4):
+        drain(mgr)
+        mgr.on_turn_end(SimpleNamespace(status="error"), SESSION)
+        delays.append(goal.next_at - clock.t)
+        clock.t = goal.next_at
+    assert delays == sorted(delays) and delays[1] == 2 * delays[0]
+    drain(mgr)
+    mgr.on_turn_end(SimpleNamespace(status="error"), SESSION)
+    assert goal.status == "paused"
+
+
+def test_budgets_exhaust_goal(tmp_path) -> None:
+    clock = Clock()
+    spent = [0.0]
+    mgr, _ = make(tmp_path, clock=clock, cost=lambda: spent[0])
+    turns = mgr.create("a", SESSION, max_turns=2)
+    for _ in range(2):
+        drain(mgr)
+        clock.t += 10
+        mgr.on_turn_end(done(), SESSION)
+    assert turns.status == "exhausted" and "turn limit" in turns.note
+
+    mgr2, _ = make(tmp_path / "b", clock=clock, cost=lambda: spent[0])
+    capped = mgr2.create("c", SESSION, max_cost_usd=1.0)
+    drain(mgr2)
+    spent[0] += 1.5
+    mgr2.on_turn_end(done(), SESSION)
+    assert capped.status == "exhausted" and "cost" in capped.note
+
+    mgr3, _ = make(tmp_path / "c", clock=clock)
+    timed = mgr3.create("t", SESSION, max_hours=1)
+    drain(mgr3)
+    clock.t += 3601
+    mgr3.on_turn_end(done(), SESSION)
+    assert timed.status == "exhausted" and "time limit" in timed.note
+
+
+def test_parse_verdict() -> None:
+    assert parse_verdict("all good\nVERDICT: APPROVED") == (True, "all good")
+    ok, fb = parse_verdict("missing tests\n**VERDICT: REJECTED**")
+    assert ok is False and "missing tests" in fb
+    assert parse_verdict("no verdict here")[0] is None
+    # the last verdict wins
+    assert parse_verdict("VERDICT: REJECTED\nre-checked\nVERDICT: APPROVED")[0] is True
+
+
+@pytest.mark.asyncio
+async def test_claim_is_reviewed_rejected_then_approved(tmp_path) -> None:
+    clock = Clock()
+    replies = ["tests missing\nVERDICT: REJECTED", "ok\nVERDICT: APPROVED"]
+    prompts: list[str] = []
+
+    async def reviewer(prompt: str) -> str:
+        prompts.append(prompt)
+        return replies.pop(0)
+
+    mgr, notes = make(tmp_path, reviewer=reviewer, clock=clock)
+    goal = mgr.create("build it", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: done, see src/"), SESSION)
+    assert goal.phase == "reviewing"
+    assert mgr.pending_wakes(SESSION) == []  # nothing runs during the review
+    await asyncio.gather(*mgr._reviews)
+    assert "build it" in prompts[0] and "done, see src/" in prompts[0]
+    assert goal.rejections == 1 and goal.phase == "work"
+    clock.t += PACE_SECONDS + 1
+    feedback = drain(mgr)[0].text
+    assert "REJECTED" in feedback and "tests missing" in feedback
+
+    mgr.on_turn_end(done("GOAL_COMPLETE: fixed"), SESSION)
+    await asyncio.gather(*mgr._reviews)
+    assert goal.status == "achieved"
+    assert [h["verdict"] for h in goal.history] == ["rejected", "approved"]
+    assert any("achieved" in text for _lvl, text in notes)
+
+
+@pytest.mark.asyncio
+async def test_too_many_rejections_hand_back_to_human(tmp_path) -> None:
+    async def reviewer(_prompt: str) -> str:
+        return "still wrong\nVERDICT: REJECTED"
+
+    clock = Clock()
+    mgr, _ = make(tmp_path, reviewer=reviewer, clock=clock)
+    goal = mgr.create("g", SESSION)
+    goal.max_rejections = 2
+    for _ in range(2):
+        drain(mgr)
+        mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)
+        await asyncio.gather(*mgr._reviews)
+        clock.t += PACE_SECONDS + 1
+    assert goal.status == "paused" and "rejected 2" in goal.note
+
+
+@pytest.mark.asyncio
+async def test_periodic_checkpoint_rejection_does_not_count(tmp_path) -> None:
+    async def reviewer(_prompt: str) -> str:
+        return "keep going: docs missing\nVERDICT: REJECTED"
+
+    clock = Clock()
+    mgr, _ = make(tmp_path, reviewer=reviewer, clock=clock)
+    goal = mgr.create("g", SESSION, review_every=2)
+    for _ in range(2):
+        drain(mgr)
+        mgr.on_turn_end(done(), SESSION)
+        if goal.phase == "reviewing":
+            await asyncio.gather(*mgr._reviews)
+        clock.t += PACE_SECONDS + 1
+    assert goal.rejections == 0 and goal.turns_since_review == 0
+    assert "Checkpoint review" in drain(mgr)[0].text
+
+
+@pytest.mark.asyncio
+async def test_reviewer_failure_is_not_a_verdict(tmp_path) -> None:
+    async def reviewer(_prompt: str) -> str:
+        raise RuntimeError("boom")
+
+    mgr, _ = make(tmp_path, reviewer=reviewer)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)
+    await asyncio.gather(*mgr._reviews)
+    assert goal.status == "active" and goal.rejections == 0
+    assert goal.history[-1]["verdict"] == "inconclusive"
+
+
+@pytest.mark.asyncio
+async def test_stop_during_review_is_respected(tmp_path) -> None:
+    gate = asyncio.Event()
+
+    async def reviewer(_prompt: str) -> str:
+        await gate.wait()
+        return "VERDICT: APPROVED"
+
+    mgr, _ = make(tmp_path, reviewer=reviewer)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("GOAL_COMPLETE: x"), SESSION)
+    mgr.stop(goal.id)
+    gate.set()
+    await asyncio.gather(*mgr._reviews)
+    assert goal.status == "stopped"
+
+
+def test_state_survives_restart_and_rearms_inflight(tmp_path) -> None:
+    clock = Clock()
+    mgr, _ = make(tmp_path, clock=clock)
+    goal = mgr.create("persist me", SESSION, "/w")
+    drain(mgr)  # a turn was running when the process died
+    reloaded, _ = make(tmp_path, clock=clock)
+    again = reloaded.get(goal.id)
+    assert again is not None and again.objective == "persist me"
+    assert again.is_active and not again.in_flight
+    wakes = reloaded.pending_wakes(SESSION)
+    assert len(wakes) == 1 and "previous session ended" in wakes[0].text
+
+
+def test_resume_rebinds_to_new_session(tmp_path) -> None:
+    mgr, _ = make(tmp_path)
+    goal = mgr.create("g", SESSION)
+    mgr.pause(goal.id)
+    mgr.resume(goal.id, "sess-2")
+    assert goal.session_id == "sess-2"
+    assert mgr.pending_wakes("sess-2") and not mgr.pending_wakes(SESSION)
+    mgr.stop(goal.id)
+    with pytest.raises(ValueError):
+        mgr.resume(goal.id)
+    assert mgr.resume("zzzz") is None
+
+
+def test_marker_detection_ignores_mid_sentence_mentions(tmp_path) -> None:
+    mgr, _ = make(tmp_path)
+    goal = mgr.create("g", SESSION)
+    drain(mgr)
+    mgr.on_turn_end(done("I will write GOAL_BLOCKED: later maybe"), SESSION)
+    assert goal.status == "active"

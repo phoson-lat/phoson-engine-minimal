@@ -8,6 +8,8 @@ dependency-free (stdlib only):
 - ``file`` — poll a path or glob and fire on creation/change (mtime+size).
 - ``command`` — run a shell command on an interval; fire on non-zero exit
   or when the (truncated) output changes.
+- ``cron`` — fire on a 5-field cron schedule (wall clock, optional IANA
+  timezone), carrying an optional ``prompt`` for the agent to act on.
 
 ``sleep_fn`` and ``now_fn`` are injectable so tests can run the loops
 deterministically with a fake clock; production uses ``asyncio.sleep`` and
@@ -21,8 +23,11 @@ import hashlib
 import logging
 from typing import Any
 from pathlib import Path
+from datetime import tzinfo, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from collections.abc import Callable, Awaitable
 
+from .cron import parse_cron
 from .storage import MonitorDef
 
 logger = logging.getLogger(__name__)
@@ -301,6 +306,83 @@ class CommandKind:
                 await _call_fire(fire, defn.name, CommandKind.kind_name, payload)
 
 
+class CronKind:
+    """Fire on a cron schedule, carrying the instruction the agent should run.
+
+    Runs missed during downtime (host closed, laptop asleep) are *skipped*,
+    not replayed: after a restart the loop waits for the next future slot.
+    """
+
+    kind_name = "cron"
+
+    @staticmethod
+    def validate_spec(spec: dict) -> dict:
+        expression = _require_str(spec, "expression").strip()
+        parse_cron(expression)
+        tz_name = spec.get("timezone")
+        if tz_name is not None:
+            _zone(tz_name)
+        prompt = spec.get("prompt", "")
+        if not isinstance(prompt, str):
+            raise ValueError("spec.prompt must be a string")
+        once = spec.get("once", False)
+        if not isinstance(once, bool):
+            raise ValueError("spec.once must be a boolean")
+        out: dict = {"expression": expression, "prompt": prompt.strip(), "once": once}
+        if tz_name is not None:
+            out["timezone"] = tz_name
+        return out
+
+    @staticmethod
+    async def run(
+        defn: MonitorDef,
+        fire: FireCallback,
+        *,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        now_fn: Callable[[tzinfo | None], datetime] = datetime.now,
+    ) -> None:
+        schedule = parse_cron(str(defn.spec["expression"]))
+        tz = _zone(defn.spec.get("timezone"))
+        prompt = str(defn.spec.get("prompt", ""))
+        once = bool(defn.spec.get("once", False))
+        while True:
+            now = now_fn(tz)
+            target = schedule.next_after(now)
+            if target is None:
+                logger.warning("cron %r never fires again", defn.name)
+                return
+            # Sleep in bounded chunks and re-check the wall clock: a long
+            # asyncio.sleep drifts across suspend/resume and DST changes.
+            while True:
+                remaining = (target - now_fn(tz)).total_seconds()
+                if remaining <= 0:
+                    break
+                await sleep_fn(min(remaining, 60.0))
+            payload: dict[str, Any] = {
+                "expression": defn.spec["expression"],
+                "scheduled_for": target.isoformat(),
+            }
+            if prompt:
+                payload["prompt"] = prompt
+            await _call_fire(fire, defn.name, CronKind.kind_name, payload)
+            if once:
+                return
+
+
+def _zone(name: Any) -> tzinfo | None:
+    """IANA zone for ``name``; ``None`` (host-local time) when unset."""
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name:
+        raise ValueError(
+            "spec.timezone must be an IANA name like 'America/Mexico_City'"
+        )
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ValueError(f"spec.timezone {name!r} is not a known IANA zone") from None
+
+
 async def _call_fire(
     fire: FireCallback, name: str, kind: str, payload: dict[str, Any]
 ) -> None:
@@ -313,6 +395,7 @@ _KINDS: dict[str, type] = {
     "interval": IntervalKind,
     "file": FileKind,
     "command": CommandKind,
+    "cron": CronKind,
 }
 
 

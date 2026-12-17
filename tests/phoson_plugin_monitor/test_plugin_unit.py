@@ -59,6 +59,7 @@ class TestToolSchemas:
             "interval",
             "file",
             "command",
+            "cron",
         ]
         # Injected kw-only parameter must NOT leak into the schema.
         assert "session_id_provider" not in params["properties"]
@@ -435,7 +436,7 @@ _NOTIFIES: list[tuple[str, str]] = []
 class TestMonitorsCommand:
     def test_spec_declares_handler(self) -> None:
         commands = MonitorPlugin().get_commands()
-        assert len(commands) == 1
+        assert [c.names for c in commands] == [("/monitors",), ("/cron",)]
         assert commands[0].names == ("/monitors",)
         assert commands[0].handler == "handle_monitors"
         assert commands[0].primary == "/monitors"

@@ -68,7 +68,7 @@ async def _poll_until(predicate, timeout: float = 10.0) -> None:
 
 class TestValidateSpec:
     def test_known_kinds(self) -> None:
-        assert known_kinds() == ["interval", "file", "command"]
+        assert known_kinds() == ["interval", "file", "command", "cron"]
 
     def test_unknown_kind(self) -> None:
         with pytest.raises(ValueError, match="Unknown monitor kind"):
@@ -416,3 +416,104 @@ class TestRunKind:
 
         with pytest.raises(ValueError):
             await run_kind(_defn("ghost", {}), fire, sleep_fn=FakeClock().sleep)
+
+
+# ── cron ─────────────────────────────────────────────────────────────────
+
+from datetime import UTC, datetime  # noqa: E402
+
+from phoson_plugin_monitor.cron import parse_cron  # noqa: E402
+
+
+def _utc(*args: int) -> datetime:
+    return datetime(*args, tzinfo=UTC)
+
+
+def test_cron_next_weekday_morning() -> None:
+    schedule = parse_cron("0 9 * * 1-5")
+    # Friday 2026-12-18 10:00 -> next is Monday 2026-12-21 09:00.
+    assert schedule.next_after(_utc(2026, 12, 18, 10, 0)) == _utc(2026, 12, 21, 9, 0)
+    # Strictly after: exactly 09:00 moves on to the next day.
+    assert schedule.next_after(_utc(2026, 12, 17, 9, 0)) == _utc(2026, 12, 18, 9, 0)
+
+
+def test_cron_steps_lists_names_and_aliases() -> None:
+    assert parse_cron("*/15 * * * *").minutes == frozenset({0, 15, 30, 45})
+    assert parse_cron("0 0 * jan,mar *").months == frozenset({1, 3})
+    assert parse_cron("0 0 * * sun").weekdays == frozenset({0})
+    assert parse_cron("0 0 * * 7").weekdays == frozenset({0})
+    assert parse_cron("@hourly").minutes == frozenset({0})
+
+
+def test_cron_dom_or_dow_when_both_restricted() -> None:
+    schedule = parse_cron("0 0 13 * 5")  # the 13th OR any Friday
+    assert schedule.next_after(_utc(2026, 12, 1, 0, 0)) == _utc(2026, 12, 4, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "* * * *",
+        "61 * * * *",
+        "* 24 * * *",
+        "5-1 * * * *",
+        "*/0 * * * *",
+        "x * * * *",
+    ],
+)
+def test_cron_rejects_invalid(bad: str) -> None:
+    with pytest.raises(ValueError):
+        parse_cron(bad)
+
+
+def test_cron_impossible_date_returns_none() -> None:
+    assert parse_cron("0 0 31 2 *").next_after(_utc(2026, 1, 1, 0, 0)) is None
+
+
+def test_cron_spec_validation() -> None:
+    assert "cron" in known_kinds()
+    spec = validate_spec(
+        "cron", {"expression": "0 9 * * *", "prompt": " hi ", "timezone": "UTC"}
+    )
+    assert spec["prompt"] == "hi" and spec["timezone"] == "UTC"
+    with pytest.raises(ValueError):
+        validate_spec("cron", {"expression": "nope"})
+    with pytest.raises(ValueError):
+        validate_spec("cron", {"expression": "0 9 * * *", "timezone": "Mars/Base"})
+
+
+@pytest.mark.asyncio
+async def test_cron_kind_fires_with_prompt_then_stops_when_once() -> None:
+    from phoson_plugin_monitor.kinds import CronKind
+
+    now = [_utc(2026, 12, 17, 8, 59, 30)]
+    fired: list[dict] = []
+
+    async def sleep(seconds: float) -> None:
+        from datetime import timedelta
+
+        now[0] += timedelta(seconds=seconds)
+
+    async def fire(_name: str, kind: str, payload: dict) -> None:
+        fired.append({"kind": kind, **payload})
+
+    defn = MonitorDef(
+        name="daily",
+        kind="cron",
+        spec={
+            "expression": "0 9 * * *",
+            "prompt": "check",
+            "timezone": "UTC",
+            "once": True,
+        },
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert fired == [
+        {
+            "kind": "cron",
+            "expression": "0 9 * * *",
+            "scheduled_for": "2026-12-17T09:00:00+00:00",
+            "prompt": "check",
+        }
+    ]
