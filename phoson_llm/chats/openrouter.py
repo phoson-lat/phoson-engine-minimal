@@ -174,7 +174,9 @@ class OpenRouterChat(LazySDKClient, BaseLLMChat):
             # No cost_calculator: OpenRouter reports the authoritative
             # cost in usage.cost, which the shared loop reads directly.
             extra_kwargs=extra_kwargs or None,
-            accepts=frozenset(caps.input) if caps else None,
+            # OpenRouter parses files (PDFs) itself for models without native
+            # file input, so "file" is never gated here.
+            accepts=frozenset(caps.input | {"file"}) if caps else None,
             video_url=True,
         ):
             yield event

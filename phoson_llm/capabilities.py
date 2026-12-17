@@ -154,7 +154,10 @@ async def refresh_openrouter_capabilities(
         _Fetch.lock = asyncio.Lock()
     async with _Fetch.lock:
         now = time.monotonic()
-        if not force and _Fetch.fetched_at and now - _Fetch.fetched_at < _CATALOG_TTL_S:
+        if not force and (
+            (_Fetch.fetched_at and now - _Fetch.fetched_at < _CATALOG_TTL_S)
+            or (_Fetch.failed_at and now - _Fetch.failed_at < _CATALOG_RETRY_S)
+        ):
             return
         try:
             import httpx

@@ -59,8 +59,8 @@ _PROVIDER_COMPAT_NOTES: dict[str, str] = {
     **{ext: _OFFICE_NOTE for ext in DOCUMENT_EXTS - {".pdf"}},
 }
 _VIDEO_NOTE = (
-    "Video reaches the model as media only on OpenRouter and Gemini models "
-    "that accept it; elsewhere it becomes a text placeholder."
+    "Video reaches the model as media only on OpenRouter models that accept "
+    "it; elsewhere it becomes a text placeholder."
 )
 
 
@@ -97,7 +97,9 @@ def provider_compat_warning(
         A warning message, or ``None`` when the type is broadly safe.
     """
     need = modality_for_suffix(suffix)
-    if need and active_provider and model:
+    # Only OpenRouter enforces the registry (other adapters ignore it), and it
+    # parses files itself, so "file" never depends on the model.
+    if need and need != "file" and active_provider == "openrouter" and model:
         caps = lookup(active_provider, model)
         if caps is not None:
             if caps.accepts(need):

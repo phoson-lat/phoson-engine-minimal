@@ -108,7 +108,6 @@ def test_other_backends_still_get_the_video_note() -> None:
         (ImageBlock(source="https://x.test/a.png"), "image"),
         (AudioBlock(source="data:audio/wav;base64,AAAA"), "audio"),
         (VideoBlock(source="https://x.test/c.mp4"), "video"),
-        (DocumentBlock(source="data:application/pdf;base64,AAAA"), "file"),
     ],
 )
 def test_unsupported_modality_becomes_a_visible_note(block, kind) -> None:
@@ -195,3 +194,67 @@ async def test_openrouter_sends_everything_for_an_unlisted_model(monkeypatch) ->
         monkeypatch, "g/unlisted", ImageBlock(source="https://x.test/a.png")
     )
     assert parts[1]["type"] == "image_url"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_still_forwards_pdfs_to_text_only_models(monkeypatch) -> None:
+    # OpenRouter parses PDFs itself when the model has no native file input.
+    set_capabilities("openrouter", "g/text", [])
+    parts = await _sent_content(
+        monkeypatch,
+        "g/text",
+        DocumentBlock(source="data:application/pdf;base64,AAAA", filename="r.pdf"),
+    )
+    assert parts[1]["type"] == "file"
+
+
+def test_omission_note_never_carries_an_inline_payload() -> None:
+    payload = "A" * 50_000
+    part = _parts(
+        AudioBlock(source=f"data:audio/wav;base64,{payload}"),
+        accepts=frozenset({"text"}),
+    )[1]
+    assert part["text"] == "[audio omitted: this model does not accept audio input]"
+
+
+def test_omission_note_names_a_bounded_file_without_the_query() -> None:
+    part = _parts(
+        ImageBlock(source="https://x.test/p/a.png?token=secret#frag"),
+        accepts=frozenset({"text"}),
+    )[1]
+    assert "a.png" in part["text"] and "secret" not in part["text"]
+    long = _parts(
+        ImageBlock(source="https://x.test/" + "n" * 500 + ".png"),
+        accepts=frozenset({"text"}),
+    )[1]
+    assert len(long["text"]) < 200
+
+
+@pytest.mark.asyncio
+async def test_queued_refreshes_respect_the_failure_backoff(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    calls = 0
+
+    class Client:
+        def __init__(self, *a, **k) -> None: ...
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a) -> None: ...
+        async def get(self, url):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(capabilities._Fetch, "fetched_at", 0.0)
+    monkeypatch.setattr(capabilities._Fetch, "failed_at", 0.0)
+    monkeypatch.setattr(capabilities._Fetch, "lock", None)
+    await asyncio.gather(
+        *(capabilities.refresh_openrouter_capabilities() for _ in range(5))
+    )
+    assert calls == 1

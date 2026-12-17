@@ -191,6 +191,14 @@ def _convert_document_block(block: "DocumentBlock") -> JsonObject:
     }
 
 
+def _display_name(source: str) -> str | None:
+    """A short file name for a note; never an inline ``data:`` payload."""
+    if source.startswith("data:"):
+        return None
+    name = source.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return name[:80] or None
+
+
 def modality_omitted(kind: str, name: str | None = None) -> JsonObject:
     """The visible note that replaces a block the model cannot read."""
     what = f"{kind} ({name})" if name else kind
@@ -236,8 +244,9 @@ def _convert_content_block(
             VideoBlock: "video",
         }.get(type(block))
         if kind is not None and kind not in accepts:
-            name = str(getattr(block, "source", "")).rsplit("/", 1)[-1]
-            return modality_omitted(kind, name)
+            return modality_omitted(
+                kind, _display_name(str(getattr(block, "source", "")))
+            )
 
     if isinstance(block, ImageBlock):
         source = block.source
