@@ -81,3 +81,101 @@ def test_attach_rejects_unknown_type(tmp_path: Path) -> None:
 def test_compat_warning_office_file() -> None:
     warning = provider_compat_warning(".docx")
     assert warning is not None and "Bedrock" in warning
+
+
+# ─── model-aware warnings ────────────────────────────────────────────────────
+
+
+def test_warning_follows_the_model_when_its_modalities_are_known() -> None:
+    from phoson_llm import capabilities
+
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("openrouter", "g/video", ["image", "video"])
+        capabilities.set_capabilities("openrouter", "g/text", [])
+        assert provider_compat_warning(".mp4", "openrouter", "g/video") is None
+        assert provider_compat_warning(".png", "openrouter", "g/video") is None
+        warning = provider_compat_warning(".mp3", "openrouter", "g/video")
+        assert warning and "does not accept audio" in warning
+        assert "image, video" in warning
+        text_only = provider_compat_warning(".png", "openrouter", "g/text")
+        assert text_only and "text only" in text_only
+        # unknown model: the generic provider note applies
+        assert "Video reaches" in provider_compat_warning(
+            ".mp4", "openrouter", "g/unlisted"
+        )
+    finally:
+        capabilities.registry.clear()
+
+
+def test_picker_shows_the_extra_modalities() -> None:
+    from phoson_cli.models import ModelOption
+    from phoson_cli.model_picker import _format_meta
+
+    opt = ModelOption(
+        id="g/m", label="m", provider="openrouter", modalities=("image", "video")
+    )
+    assert _format_meta(opt).startswith("img·vid")
+    assert _format_meta(ModelOption(id="x", label="x", provider="p")) == "p"
+
+
+def test_registry_claims_are_limited_to_the_adapter_that_enforces_them() -> None:
+    from phoson_llm import capabilities
+
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("gemini", "g/m", ["video"])
+        # Gemini ignores the registry: the generic note must not be suppressed.
+        assert provider_compat_warning(".mp4", "gemini", "g/m") is not None
+        capabilities.set_capabilities("openrouter", "g/text", [])
+        # OpenRouter parses files itself, whatever the model says.
+        assert provider_compat_warning(".pdf", "openrouter", "g/text") is not None
+        assert "does not accept" not in (
+            provider_compat_warning(".pdf", "openrouter", "g/text") or ""
+        )
+    finally:
+        capabilities.registry.clear()
+
+
+def test_picker_badges_follow_a_pin_over_the_catalog(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from phoson_cli import model_selector
+    from phoson_llm import capabilities
+
+    payload = {
+        "data": [
+            {
+                "id": "g/m",
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {},
+            }
+        ]
+    }
+
+    class Response:
+        def raise_for_status(self) -> None: ...
+        def json(self):
+            return payload
+
+    class Client:
+        def __init__(self, *a, **k) -> None: ...
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a) -> None: ...
+        async def get(self, *a, **k):
+            return Response()
+
+    monkeypatch.setattr(model_selector.httpx, "AsyncClient", Client)
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("openrouter", "g/m", [])
+        config = SimpleNamespace(
+            model="g/m", provider="openrouter", openrouter_api_key=None
+        )
+        options = asyncio.run(model_selector._list_openrouter_models(config))
+        assert options[0].modalities == ()
+    finally:
+        capabilities.registry.clear()

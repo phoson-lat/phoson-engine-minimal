@@ -38,6 +38,7 @@ from prompt_toolkit.completion import (
 
 from phoson_agent import CliCommandSpec, CliCommandInvocation
 from phoson_llm.schemas import REASONING_EFFORTS
+from phoson_llm.capabilities import refresh_openrouter_capabilities
 from phoson_agent.sessions.storage_jsonl import list_session_metas
 
 from .theme import get_theme, default_theme_registry
@@ -1319,8 +1320,12 @@ class CommandHandler:
             return True
 
         r.print_info(f"Attached  {cmd.args}")
+        if self.session.config.provider == "openrouter":
+            await refresh_openrouter_capabilities()  # best effort, cached
         warning = provider_compat_warning(
-            Path(cmd.args).suffix.lower(), self.session.config.provider
+            Path(cmd.args).suffix.lower(),
+            self.session.config.provider,
+            self.session.config.model,
         )
         if warning:
             r.print_info(f"⚠ {warning}")

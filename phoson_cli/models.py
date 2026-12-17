@@ -48,6 +48,9 @@ class ModelOption:
     #: OpenRouter `benchmarks.artificial_analysis.agentic_index` (I-113).
     #: ``None`` when the provider (or model) doesn't expose it.
     agentic_index: float | None = None
+    #: Input modalities the model accepts beyond text (``image``, ``audio``,
+    #: ``video``, ``file``), when the catalog says. ``None`` = unknown.
+    modalities: tuple[str, ...] | None = None
 
 
 def models_file_path(home: str | Path | None = None) -> Path:
@@ -276,6 +279,7 @@ def apply_model_overrides(
                 ),
                 pricing=opt.pricing,
                 agentic_index=opt.agentic_index,
+                modalities=opt.modalities,
             )
         )
 

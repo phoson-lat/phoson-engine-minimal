@@ -7,6 +7,9 @@ from collections.abc import Callable
 
 import httpx
 
+from phoson_llm import capabilities
+from phoson_llm.capabilities import parse_openrouter_catalog
+
 from .config import PhosonConfig, _models_provider_base_url
 from .models import (
     KNOWN_PROVIDERS,
@@ -294,6 +297,9 @@ async def _list_openrouter_models(config: PhosonConfig) -> list[ModelOption]:
         raise ModelListingError(f"Failed to fetch OpenRouter models: {exc}") from exc
 
     items = data.get("data") or data.get("models") or []
+    # The same listing feeds the engine's registry, so attachments are
+    # checked against the model before the first request is ever sent.
+    capabilities.registry.update("openrouter", parse_openrouter_catalog(data))
     options = []
     for item in items:
         model_id = item.get("id", "")
@@ -301,6 +307,7 @@ async def _list_openrouter_models(config: PhosonConfig) -> list[ModelOption]:
             continue
         context_length = item.get("context_length")
         pricing = _format_openrouter_pricing(item.get("pricing") or {})
+        caps = capabilities.lookup("openrouter", model_id)
         options.append(
             ModelOption(
                 id=model_id,
@@ -312,6 +319,9 @@ async def _list_openrouter_models(config: PhosonConfig) -> list[ModelOption]:
                 else None,
                 pricing=pricing,
                 agentic_index=_openrouter_agentic_index(item),
+                modalities=tuple(m for m in caps.ordered() if m != "text")
+                if caps
+                else None,
             )
         )
     return _prioritize_current(
