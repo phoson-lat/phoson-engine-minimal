@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.70.0 (2026-12-17)
+
+OpenCode joins the providers, Gemini stops failing on MCP tool schemas, and usage is no longer lost when a provider sends it on the last content chunk.
+
+### Feat
+
+- **llm**, **cli**: new `opencode` provider for OpenCode Zen (`https://opencode.ai/zen/v1`) and Go (set `OPENCODE_BASE_URL`, `opencode_base_url` or the `models.json` `base_url` to `https://opencode.ai/zen/go/v1`); the key is `OPENCODE_API_KEY`. It is available in the setup wizard, `build_chat("opencode")` and the model picker. Only the models served over Chat Completions work (DeepSeek, GLM, Kimi, MiniMax, Mistral and the free ones); Claude, GPT, Grok and Gemini entries use other protocols and are hidden. The picker lists models without sending the key and uses `limit.input` as the window when it is below `limit.context`. Prompt caching is implicit upstream. The cost is priced from the gateway's public `/models` catalog (per gateway, cached 6 h, never delaying a turn beyond 5 s) and reads as unknown when it is unavailable. ([#341](https://github.com/phoson-lat/phoson-engine-minimal/pull/341))
+
+### Fix
+
+- **llm**: usage sent on a chunk that also carries `choices` is no longer dropped, so OpenRouter calls report their tokens and provider-reported cost again. ([#340](https://github.com/phoson-lat/phoson-engine-minimal/issues/340), [#341](https://github.com/phoson-lat/phoson-engine-minimal/pull/341))
+- **llm**: Gemini no longer answers `400 INVALID_ARGUMENT … Invalid JSON payload` for MCP and plugin tools. Tool schemas are reduced to the subset the Gemini API accepts: `additionalProperties`, `$schema`, `exclusiveMinimum` and similar keywords are dropped, local `$ref`/`allOf`/`oneOf`/`const` and `["T", "null"]` types are normalised, and recursive or oversized schemas are bounded instead of stalling the request. ([#342](https://github.com/phoson-lat/phoson-engine-minimal/pull/342))
+
+### Build
+
+- `google-genai` is installed with the CLI instead of requiring the `gemini` extra (kept for existing installs). The adapter still imports it lazily, so startup is unchanged. ([#342](https://github.com/phoson-lat/phoson-engine-minimal/pull/342))
+
 ## v0.69.0 (2026-12-14)
 
 One-shot runs (`phoson-cli -p`) finish cleanly instead of stopping on a cut-off or empty turn, and the turn-end line shows the generation speed.
