@@ -784,9 +784,12 @@ async def stream_chat_completions(
 
     try:
         async for chunk in await client.chat.completions.create(**kwargs):
+            # Usage may arrive on a trailing choice-less chunk (OpenAI) or on
+            # the last content chunk, next to ``finish_reason`` (OpenRouter):
+            # read it before the ``choices`` check so neither is dropped.
+            if getattr(chunk, "usage", None):
+                final_usage = chunk.usage
             if not chunk.choices:
-                if chunk.usage:
-                    final_usage = chunk.usage
                 continue
 
             delta = chunk.choices[0].delta
