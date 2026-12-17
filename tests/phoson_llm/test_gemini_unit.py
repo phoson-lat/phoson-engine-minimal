@@ -481,3 +481,151 @@ def test_cyclic_ref_does_not_recurse_forever() -> None:
 
 def test_parameterless_tool_has_no_parameters_schema() -> None:
     assert _declared({"type": "object", "properties": {}}) is None
+
+
+# ─── Tool schemas: review follow-ups (CodeRabbit on #342) ───────────────────
+
+
+def test_ref_chains_are_resolved() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A", "description": "mine"}},
+            "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"type": "string"}},
+        }
+    )
+    assert params.properties["a"].type == "STRING"
+    assert params.properties["a"].description == "mine"  # sibling kept
+
+
+def test_allof_branches_are_merged_and_empty_outer_properties_do_not_erase_them() -> (
+    None
+):
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {},  # what the MCP sanitizer inserts
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"],
+                },
+                {
+                    "type": "object",
+                    "properties": {"b": {"type": "integer"}},
+                    "required": ["b"],
+                },
+                {"$ref": "#/$defs/C"},
+            ],
+            "$defs": {"C": {"properties": {"c": {"type": "boolean"}}}},
+        }
+    )
+    assert set(params.properties) == {"a", "b", "c"}
+    assert set(params.required) == {"a", "b"}  # order is irrelevant
+
+
+def test_object_alternatives_are_not_parameterless() -> None:
+    params = _declared(
+        {
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}},
+                {"type": "object", "properties": {"b": {"type": "integer"}}},
+            ],
+            "properties": {},
+        }
+    )
+    assert params is not None and len(params.any_of) == 2
+
+
+def test_non_string_const_and_enum_are_not_turned_into_python_strings() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {
+                "flag": {"type": "boolean", "const": True},
+                "n": {"type": "integer", "enum": [1, 2]},
+                "s": {"type": "string", "const": "x"},
+            },
+        }
+    )
+    assert params.properties["flag"].enum is None
+    assert params.properties["flag"].type == "BOOLEAN"
+    assert params.properties["n"].enum is None
+    assert params.properties["s"].enum == ["x"]
+
+
+def _tree_schema() -> dict:
+    return {
+        "type": "object",
+        "properties": {"tree": {"$ref": "#/$defs/Node"}},
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "left": {"$ref": "#/$defs/Node"},
+                    "right": {"$ref": "#/$defs/Node"},
+                },
+            }
+        },
+    }
+
+
+def test_recursive_refs_expand_in_linear_time() -> None:
+    from phoson_llm.chats import gemini
+
+    budget = [gemini._MAX_SCHEMA_NODES]
+    schema = _tree_schema()
+    gemini._gemini_schema(schema, schema, budget)
+    assert gemini._MAX_SCHEMA_NODES - budget[0] < 20  # cycle cut at first re-entry
+
+
+def test_nonrecursive_reuse_of_a_definition_is_kept() -> None:
+    params = _declared(
+        {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/P"},
+                "b": {"$ref": "#/$defs/P"},
+            },
+            "$defs": {"P": {"type": "string"}},
+        }
+    )
+    assert params.properties["a"].type == params.properties["b"].type == "STRING"
+
+
+def test_exponential_expansion_is_bounded_and_falls_back_to_top_level(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import time
+
+    # Not recursive, so the cycle guard never fires, but every level references
+    # the next one twice: 2**40 paths without a node budget.
+    defs = {
+        f"L{i}": {
+            "type": "object",
+            "properties": {
+                "x": {"$ref": f"#/$defs/L{i + 1}"},
+                "y": {"$ref": f"#/$defs/L{i + 1}"},
+            },
+        }
+        for i in range(40)
+    }
+    defs["L40"] = {"type": "string"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "root": {"$ref": "#/$defs/L0", "description": "deep"},
+            "n": {"type": "integer"},
+        },
+        "required": ["root"],
+        "$defs": defs,
+    }
+    started = time.monotonic()
+    with caplog.at_level("WARNING"):
+        params = _declared(schema)
+    assert time.monotonic() - started < 2
+    assert "too large" in caplog.text
+    assert params.properties["root"].description == "deep"
+    assert params.properties["n"].type == "INTEGER"
+    assert params.required == ["root"]
