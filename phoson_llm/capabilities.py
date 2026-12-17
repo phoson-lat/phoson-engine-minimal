@@ -125,6 +125,21 @@ def lookup(provider: str, model: str) -> ModelCapabilities | None:
     return registry.get(provider, model)
 
 
+def accepts_modality(provider: str, model: str, modality: str) -> bool | None:
+    """Whether ``model`` reads ``modality``: ``True``/``False``, or ``None`` if unknown.
+
+    Only OpenRouter enforces the registry, so every other provider is
+    *unknown* here. OpenRouter parses files (PDFs) itself for models without
+    native file input, so ``file`` is always accepted.
+    """
+    if modality in ("text", "file"):
+        return True
+    if provider != "openrouter":
+        return None
+    caps = lookup(provider, model)
+    return None if caps is None else caps.accepts(modality)
+
+
 def set_capabilities(provider: str, model: str, input: list[str]) -> None:
     """Pin a model's input modalities (user config, tests, private gateways)."""
     registry.pin(provider, model, ModelCapabilities(_normalise(input)))

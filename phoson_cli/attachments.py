@@ -16,7 +16,7 @@ from phoson_llm.schemas import (
     VideoBlock,
     DocumentBlock,
 )
-from phoson_llm.capabilities import lookup
+from phoson_llm.capabilities import lookup, accepts_modality
 
 # ─── Supported File Extensions ──────────────────────────────────────────────
 
@@ -41,7 +41,7 @@ TEXT_DOCUMENT_EXTS = {
 }
 
 #: Maximum accepted attachment size. Matches the limit enforced by the
-#: ``view_image`` tool (:data:`phoson_cli.tools.view_image.MAX_IMAGE_BYTES`).
+#: ``view_media`` tool (:data:`phoson_cli.tools.view_media.MAX_IMAGE_BYTES`).
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 _OFFICE_NOTE = (
@@ -97,18 +97,19 @@ def provider_compat_warning(
         A warning message, or ``None`` when the type is broadly safe.
     """
     need = modality_for_suffix(suffix)
-    # Only OpenRouter enforces the registry (other adapters ignore it), and it
-    # parses files itself, so "file" never depends on the model.
-    if need and need != "file" and active_provider == "openrouter" and model:
-        caps = lookup(active_provider, model)
-        if caps is not None:
-            if caps.accepts(need):
-                return None
-            have = ", ".join(m for m in caps.ordered() if m != "text") or "text only"
+    if need and active_provider and model:
+        verdict = accepts_modality(active_provider, model, need)
+        if verdict is False:
+            caps = lookup(active_provider, model)
+            have = (
+                ", ".join(m for m in caps.ordered() if m != "text") if caps else ""
+            ) or "text only"
             return (
                 f"{model} does not accept {need} input (it takes: {have}); the "
                 f"file will be replaced by a text note."
             )
+        if verdict and need != "file":  # files keep the provider note
+            return None
     note = _PROVIDER_COMPAT_NOTES.get(suffix)
     if suffix in VIDEO_EXTS:
         note = _VIDEO_NOTE

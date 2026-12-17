@@ -77,7 +77,7 @@ from .models import (
 from .runtime import build_engine_runtime
 from ._session import SessionState, SessionMetrics
 from .plugin_ui import SinkPluginUiService
-from .attachments import AttachmentManager
+from .attachments import AttachmentManager, provider_compat_warning
 from .tool_render import ToolRenderRegistry, build_tool_render_registry
 from .tools.tasks import TASK_TOOLS
 from .tool_history import stamp_tool_durations, tool_durations_from_nodes
@@ -809,6 +809,12 @@ class SessionController:
         self.engine.context.extra["session_id_provider"] = lambda: (
             self._session.tree.session_id
         )
+        # Media tools ask which model is active *when they run*: /model can
+        # change it mid-session, so this too is a provider, not a snapshot.
+        self.engine.context.extra["model_provider"] = lambda: (
+            self.config.provider,
+            self.current_model,
+        )
         # Same idea for the working directory: monitors are scoped to the
         # session's cwd (a front end may move a built session elsewhere).
         cwd_provider = self._session_cwd
@@ -1148,6 +1154,14 @@ class SessionController:
             for m in expanded.mentions:
                 if not m.ok:
                     self.sink.notify("warn", f"@{m.raw[1:]}: {m.error}")
+                elif m.block is not None:
+                    warning = provider_compat_warning(
+                        m.path.suffix.lower(), self.config.provider, self.current_model
+                    )
+                    # Only the model-specific verdict: the generic provider
+                    # notes are already shown on /attach and would nag here.
+                    if warning and "does not accept" in warning:
+                        self.sink.notify("warn", f"@{m.raw[1:]}: {warning}")
             if expanded.truncated:
                 self.sink.notify(
                     "warn",

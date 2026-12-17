@@ -106,7 +106,8 @@ _TOOL_INTENTS: dict[str, frozenset[str]] = {
     "list_dir": frozenset({INTENT_FILESYSTEM_READ}),
     "grep": frozenset({INTENT_FILESYSTEM_READ}),
     "glob": frozenset({INTENT_FILESYSTEM_READ}),
-    "view_image": frozenset({INTENT_FILESYSTEM_READ}),
+    "view_image": frozenset({INTENT_FILESYSTEM_READ}),  # legacy name
+    "view_media": frozenset({INTENT_FILESYSTEM_READ}),
     "write_file": frozenset({INTENT_FILESYSTEM_WRITE}),
     "patch_file": frozenset({INTENT_FILESYSTEM_WRITE}),
     "web_fetch": frozenset({INTENT_NETWORK_OUTBOUND}),
@@ -782,6 +783,7 @@ _READ_PATH_TOOLS: dict[str, bool] = {
     "grep": True,
     "glob": True,
     "view_image": True,
+    "view_media": True,
 }
 
 #: Credential stores under the home directory a read should not touch

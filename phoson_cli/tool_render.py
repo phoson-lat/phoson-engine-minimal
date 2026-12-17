@@ -23,6 +23,7 @@ _TOOL_VERBS: Final[dict[str, str]] = {
     "grep": "searching files",
     "glob": "globbing files",
     "view_image": "viewing image",
+    "view_media": "viewing media",
     "bash": "running command",
     "run_code": "running code",
     "skill": "loading skill",

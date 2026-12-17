@@ -258,3 +258,16 @@ async def test_queued_refreshes_respect_the_failure_backoff(monkeypatch) -> None
         *(capabilities.refresh_openrouter_capabilities() for _ in range(5))
     )
     assert calls == 1
+
+
+def test_accepts_modality_is_only_known_where_the_registry_is_enforced() -> None:
+    from phoson_llm.capabilities import accepts_modality
+
+    set_capabilities("openrouter", "g/m", ["image"])
+    set_capabilities("gemini", "g/m", [])
+    assert accepts_modality("openrouter", "g/m", "image") is True
+    assert accepts_modality("openrouter", "g/m", "audio") is False
+    assert accepts_modality("openrouter", "g/unlisted", "audio") is None
+    assert accepts_modality("gemini", "g/m", "image") is None
+    assert accepts_modality("gemini", "g/m", "file") is True
+    assert accepts_modality("openrouter", "g/m", "text") is True
