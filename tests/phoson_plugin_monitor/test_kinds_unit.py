@@ -571,3 +571,34 @@ async def test_cron_skips_slot_missed_while_asleep() -> None:
     )
     await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
     assert fired == ["2026-12-18T09:00:00+00:00"]  # not the stale 09:00 slot
+
+
+@pytest.mark.asyncio
+async def test_cron_waits_the_real_time_across_the_repeated_hour() -> None:
+    """01:59:30 EDT -> next slot 01:00 EST is 30 s ahead, not an hour behind."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from phoson_plugin_monitor.kinds import CronKind
+
+    ny = ZoneInfo("America/New_York")
+    now = [datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)]
+    slept: list[float] = []
+    fired: list[str] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        utc = now[0].astimezone(UTC) + timedelta(seconds=seconds)
+        now[0] = utc.astimezone(ny)
+
+    async def fire(_n: str, _k: str, payload: dict) -> None:
+        fired.append(payload["scheduled_for"])
+
+    defn = MonitorDef(
+        name="m",
+        kind="cron",
+        spec={"expression": "* * * * *", "timezone": "America/New_York", "once": True},
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
+    assert slept == [30.0]
+    assert fired == ["2026-11-01T01:00:00-05:00"]

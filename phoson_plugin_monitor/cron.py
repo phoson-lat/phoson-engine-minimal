@@ -70,8 +70,9 @@ class CronSchedule:
                 for hour in hours:
                     for minute in minutes:
                         for candidate in _instants(day, hour, minute):
-                            if _key(candidate) > _key(after) and (
-                                best is None or _key(candidate) < _key(best)
+                            if instant_key(candidate) > instant_key(after) and (
+                                best is None
+                                or instant_key(candidate) < instant_key(best)
                             ):
                                 best = candidate
                 if best is not None:
@@ -80,7 +81,7 @@ class CronSchedule:
         return None
 
 
-def _key(moment: datetime) -> float:
+def instant_key(moment: datetime) -> float:
     """Orderable value: the real instant for aware datetimes.
 
     Same-zone aware datetimes compare by wall clock (ignoring ``fold``), which

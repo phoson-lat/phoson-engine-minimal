@@ -146,6 +146,10 @@ Notifier = Callable[[str, str], None]
 class GoalManager:
     """Own the goals of one controller; implements the wake-provider protocol."""
 
+    #: How long a save waits for the goals-file lock before leaving its
+    #: changes pending for the next save.
+    LOCK_TIMEOUT_S = 5.0
+
     def __init__(
         self,
         path: Path | None = None,
@@ -165,6 +169,7 @@ class GoalManager:
         self._goals: dict[str, Goal] = {}
         self._reviews: set[asyncio.Task] = set()
         self._synced: dict[str, dict[str, Any]] = {}
+        self._needs_recovery: set[str] = set()
         self._load()
 
     # ── persistence ───────────────────────────────────────────────────────
@@ -197,31 +202,61 @@ class GoalManager:
             goal = self._from_dict(item)
             if goal is None:
                 continue
-            self._recover(goal)
             goal.cost_seen = self._cost()
             self._goals[gid] = goal
-            # Recovery is in-memory: only a real change gets written back.
+            # What is on disk, so a later change (including recovery) differs
+            # from it and gets written back.
             self._synced[gid] = asdict(goal)
+            if self._interrupted(goal):
+                self._needs_recovery.add(gid)
+
+    @staticmethod
+    def _interrupted(goal: Goal) -> bool:
+        """Active goal left mid-turn or mid-review by a process that died."""
+        return goal.status == "active" and (
+            goal.phase == "reviewing" or (goal.in_flight and not goal.wake_text)
+        )
 
     def _recover(self, goal: Goal) -> None:
         """Re-arm a goal whose previous process died mid-turn or mid-review."""
-        if goal.status != "active":
-            return
-        if goal.phase == "reviewing" or (goal.in_flight and not goal.wake_text):
-            goal.phase = "work"
-            goal.in_flight = False
-            # The first prompt may never have reached durable history, so
-            # restate the whole goal rather than a one-line continuation.
-            goal.wake_text = _first_prompt(goal)
-            goal.next_at = 0.0
+        goal.phase = "work"
+        goal.in_flight = False
+        # The first prompt may never have reached durable history, so
+        # restate the whole goal rather than a one-line continuation.
+        goal.wake_text = _first_prompt(goal)
+        goal.next_at = 0.0
+
+    def _recover_session(self, session_id: str | None) -> None:
+        """Recover interrupted goals of the session this controller runs.
+
+        Done lazily, per session: a goal another window is still driving must
+        not be "recovered" out from under it just because this one loaded the
+        shared file.
+        """
+        recovered = False
+        for gid in list(self._needs_recovery):
+            goal = self._goals.get(gid)
+            if goal is None or not self._interrupted(goal):
+                self._needs_recovery.discard(gid)
+            elif session_id is None or goal.session_id == session_id:
+                self._recover(goal)
+                self._needs_recovery.discard(gid)
+                recovered = True
+        if recovered:
+            self._save()
 
     @contextlib.contextmanager
     def _file_lock(self) -> Iterator[None]:
-        """Cross-process lock around the goals file (best effort, 2 s cap)."""
+        """Exclusive cross-process lock around the goals file.
+
+        Raises ``TimeoutError`` (an ``OSError``) if it cannot be taken within
+        ``LOCK_TIMEOUT_S``: the caller keeps its changes pending and retries
+        on the next save instead of writing without the lock.
+        """
         assert self._path is not None
         lock = self._path.with_suffix(".lock")
         fd: int | None = None
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + self.LOCK_TIMEOUT_S
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -234,10 +269,8 @@ class GoalManager:
                 except OSError:
                     pass
                 if time.monotonic() > deadline:
-                    break  # better an unlocked save than a lost one
+                    raise TimeoutError(f"goals file is locked: {lock}") from None
                 time.sleep(0.02)
-            except OSError:
-                break
         try:
             yield
         finally:
@@ -443,6 +476,7 @@ class GoalManager:
     # ── wake-provider protocol ────────────────────────────────────────────
 
     def _due(self, session_id: str | None) -> list[Goal]:
+        self._recover_session(session_id)
         # A limit reached while idle (or restored after a long downtime) must
         # end the goal before another turn is dispatched, not after it.
         for goal in list(self._goals.values()):
@@ -643,6 +677,9 @@ class GoalManager:
             feedback = f"the reviewer could not run ({exc})"
         if not goal.is_active or goal.phase != "reviewing" or goal.review_gen != gen:
             return  # stopped/paused/resumed while the reviewer worked
+        # The reviewer's spend is already in the session total: fold it into
+        # the goal before any outcome (a pause would otherwise lose it).
+        self._account(goal)
         now = self._now()
         goal.phase = "work"
         goal.updated_at = now
@@ -796,7 +833,12 @@ def _feedback_prompt(
         head = f"checkpoint · turn {goal.turns}"
     else:
         head = "no-verdict"
-    body = (feedback or "(none)").replace(FEEDBACK_CLOSE, "").replace(FEEDBACK_OPEN, "")
+    body = feedback or "(none)"
+    # Removing a tag can splice its neighbours into a new one
+    # (``</goal-reviewer-</goal-reviewer-feedback>feedback>``): repeat until
+    # no delimiter is left.
+    while FEEDBACK_CLOSE in body or FEEDBACK_OPEN in body:
+        body = body.replace(FEEDBACK_CLOSE, "").replace(FEEDBACK_OPEN, "")
     return (
         f"{GOAL_HEADER} {head}\n"
         f"Goal: {_short(goal)}\n"

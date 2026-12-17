@@ -27,7 +27,7 @@ from datetime import tzinfo, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from collections.abc import Callable, Awaitable
 
-from .cron import parse_cron
+from .cron import parse_cron, instant_key
 from .storage import MonitorDef
 
 logger = logging.getLogger(__name__)
@@ -359,13 +359,13 @@ class CronKind:
             # Sleep in bounded chunks and re-check the wall clock: a long
             # asyncio.sleep drifts across suspend/resume and DST changes.
             while True:
-                remaining = (target - now_fn(tz)).total_seconds()
+                remaining = instant_key(target) - instant_key(now_fn(tz))
                 if remaining <= 0:
                     break
                 await sleep_fn(min(remaining, 60.0))
             # Woke far past the slot (host asleep): that run is missed, not
             # late. Skip it and wait for the next future slot.
-            if (now_fn(tz) - target).total_seconds() > _CRON_MAX_LATE_SECONDS:
+            if instant_key(now_fn(tz)) - instant_key(target) > _CRON_MAX_LATE_SECONDS:
                 logger.info("cron %r skipped a missed slot (%s)", defn.name, target)
                 continue
             payload: dict[str, Any] = {
