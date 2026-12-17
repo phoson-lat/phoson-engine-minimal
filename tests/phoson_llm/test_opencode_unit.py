@@ -341,3 +341,52 @@ async def test_listing_honours_models_json_base_url_override(
     )
     await list_available_models(config)
     assert seen["url"] == "https://opencode.ai/zen/go/v1/models"
+
+
+def test_parse_catalog_rejects_unrepresentable_rates() -> None:
+    from phoson_llm.chats.opencode import parse_catalog
+
+    def row(model_id: str, price: object) -> dict:
+        return {
+            "id": model_id,
+            "cost": {"text": {"input": {"price": price}, "output": {"price": 1}}},
+        }
+
+    payload = {
+        "data": [
+            row("huge", 10**400),
+            row("inf", float("inf")),
+            row("nan", float("nan")),
+            row("neg", -1),
+            row("ok", 2),
+        ]
+    }
+    assert set(parse_catalog(payload)) == {"ok"}
+
+
+@pytest.mark.asyncio
+async def test_slow_catalog_is_abandoned_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from phoson_llm.chats import opencode
+
+    class Client:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, **kw):
+            await asyncio.sleep(10)  # a body that never finishes in time
+
+    monkeypatch.setattr(opencode.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(opencode, "_CATALOG_TIMEOUT_S", 0.05)
+    catalog = opencode._Catalog()
+    await catalog.refresh("https://x/models")  # returns instead of hanging
+    assert catalog.prices == {} and catalog.failed_at > 0

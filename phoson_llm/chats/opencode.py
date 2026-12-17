@@ -27,6 +27,7 @@ not in it, the cost is reported as unknown rather than guessed. (On Go the
 figure is the pay-as-you-go equivalent: the plan itself is flat-fee.)
 """
 
+import math
 import time
 import asyncio
 import logging
@@ -48,6 +49,9 @@ ENV_VAR = "OPENCODE_API_KEY"
 CATALOG_TTL_S = 6 * 3600
 #: After a failed fetch, wait this long before trying again.
 CATALOG_RETRY_S = 600
+#: Deadline for the *whole* refresh (connect, headers and body). Pricing is
+#: optional: past it the fetch is abandoned and the cost reads as unknown, so a
+#: slow catalog cannot hold up chat (the refresh lock is held meanwhile).
 _CATALOG_TIMEOUT_S = 5.0
 
 
@@ -58,7 +62,11 @@ def _mapping(value: object) -> dict:
 def _num(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if value >= 0 else None
+    try:
+        rate = float(value)  # an int beyond float range raises OverflowError
+    except OverflowError:
+        return None
+    return rate if math.isfinite(rate) and rate >= 0 else None
 
 
 def parse_catalog(payload: object) -> dict[str, PriceEntry]:
@@ -118,11 +126,12 @@ class _Catalog:
             if self.fresh(now):
                 return
             try:
-                async with httpx.AsyncClient(timeout=_CATALOG_TIMEOUT_S) as client:
-                    response = await client.get(url)
-                    response.raise_for_status()
-                    prices = parse_catalog(response.json())
-            except (httpx.HTTPError, ValueError) as exc:
+                async with asyncio.timeout(_CATALOG_TIMEOUT_S):
+                    async with httpx.AsyncClient(timeout=_CATALOG_TIMEOUT_S) as client:
+                        response = await client.get(url)
+                        response.raise_for_status()
+                        prices = parse_catalog(response.json())
+            except (httpx.HTTPError, ValueError, TimeoutError) as exc:
                 logger.debug("OpenCode price catalog unavailable: %s", exc)
                 self.failed_at = now
                 self._expire(now)
