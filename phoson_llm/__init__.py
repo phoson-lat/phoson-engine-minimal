@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         MistralChat,
         DeepSeekChat,
         LMStudioChat,
+        OpenCodeChat,
         TogetherChat,
         AnthropicChat,
         FireworksChat,
@@ -126,6 +127,7 @@ __all__ = [
     "FireworksChat",
     "CohereChat",
     "OmniRouteChat",
+    "OpenCodeChat",
     "ChatGPTChat",
     "CodeAssistChat",
     "build_chat",
@@ -195,6 +197,7 @@ _CHAT_EXPORTS = frozenset(
         "FireworksChat",
         "CohereChat",
         "OmniRouteChat",
+        "OpenCodeChat",
         "ChatGPTChat",
         "CodeAssistChat",
     }

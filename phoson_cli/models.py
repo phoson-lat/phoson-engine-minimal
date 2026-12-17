@@ -113,6 +113,7 @@ KNOWN_PROVIDERS: frozenset[str] = frozenset(
         "fireworks",
         "cohere",
         "omniroute",
+        "opencode",
         "chatgpt",
         "google-code-assist",
         "bedrock",

@@ -35,6 +35,7 @@ PROVIDER_LABELS: dict[str, str] = {
     "fireworks": "Fireworks AI",
     "cohere": "Cohere",
     "omniroute": "OmniRoute",
+    "opencode": "OpenCode",
     "chatgpt": "ChatGPT",
     "google-code-assist": "Google Code Assist",
 }

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from phoson_llm.chats.mistral import MistralChat
     from phoson_llm.chats.deepseek import DeepSeekChat
     from phoson_llm.chats.lmstudio import LMStudioChat
+    from phoson_llm.chats.opencode import OpenCodeChat
     from phoson_llm.chats.together import TogetherChat
     from phoson_llm.chats.anthropic import AnthropicChat
     from phoson_llm.chats.fireworks import FireworksChat
@@ -66,6 +67,7 @@ __all__ = [
     "FireworksChat",
     "CohereChat",
     "OmniRouteChat",
+    "OpenCodeChat",
     "ChatGPTChat",
     "CodeAssistChat",
 ]
@@ -97,6 +99,7 @@ _MODULES: dict[str, str] = {
     "ChatGPTChat": ".chatgpt",
     "CodeAssistChat": ".code_assist",
     "OmniRouteChat": ".omniroute",
+    "OpenCodeChat": ".opencode",
 }
 
 

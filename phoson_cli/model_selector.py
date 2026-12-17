@@ -124,6 +124,8 @@ async def _fetch_provider_models(config: PhosonConfig) -> list[ModelOption]:
         return await _list_lmstudio_models(config)
     if provider == "omniroute":
         return await _list_omniroute_models(config)
+    if provider == "opencode":
+        return await _list_opencode_models(config)
     if provider == "chatgpt":
         return await _list_chatgpt_models(config)
     if provider == "google-code-assist":
@@ -763,6 +765,54 @@ async def _list_lmstudio_models(config: PhosonConfig) -> list[ModelOption]:
         )
         for item in data.get("data", [])
         if item.get("id")
+    ]
+    return _prioritize_current(options, config.model)
+
+
+def _opencode_window(limit: object) -> int | None:
+    """Usable prompt size: ``input`` when the model caps it below ``context``."""
+    if not isinstance(limit, dict):
+        return None
+    return _window(limit.get("input")) or _window(limit.get("context"))
+
+
+async def _list_opencode_models(config: PhosonConfig) -> list[ModelOption]:
+    """OpenCode Zen/Go catalog, limited to what the adapter can serve.
+
+    ``/models`` is public, but each entry names the wire protocol it is served
+    on (``api``); only ``chat-completions`` models work through the adapter, so
+    Messages/Responses/Gemini/embedding/image/... entries are left out.
+    """
+    from phoson_llm.chats.opencode import OPENCODE_BASE_URL
+
+    base_url = (getattr(config, "opencode_base_url", None) or OPENCODE_BASE_URL).rstrip(
+        "/"
+    )
+    headers: dict[str, str] = {}
+    api_key = getattr(config, "opencode_api_key", None)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{base_url}/models", headers=headers or None)
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ModelListingError(f"Failed to fetch OpenCode models: {exc}") from exc
+    items = data if isinstance(data, list) else data.get("data", [])
+    options = [
+        ModelOption(
+            id=item["id"],
+            label=item.get("name") or item["id"],
+            provider="opencode",
+            description=item.get("description", "") or "",
+            context_length=_opencode_window(item.get("limit")),
+        )
+        for item in items
+        if isinstance(item, dict)
+        and item.get("id")
+        and str(item.get("type", "chat")).lower() == "chat"
+        and "chat-completions" in (item.get("api") or {"chat-completions": 1})
     ]
     return _prioritize_current(options, config.model)
 

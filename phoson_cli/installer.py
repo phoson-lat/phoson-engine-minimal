@@ -115,6 +115,7 @@ class SetupWizard:
         "fireworks",
         "cohere",
         "omniroute",
+        "opencode",
     )
 
     def __init__(
@@ -493,6 +494,12 @@ class SetupWizard:
                 "OmniRoute API key (optional, press Enter to skip)",
                 config.omniroute_api_key,
                 field_name="omniroute_api_key",
+            )
+        if "opencode" in self.enabled_providers:
+            config.opencode_api_key = await self._secret_prompt(
+                "OpenCode API key (Zen / Go)",
+                config.opencode_api_key,
+                field_name="opencode_api_key",
             )
         if "chatgpt" in self.enabled_providers:
             await self._configure_subscription_login("chatgpt")
@@ -874,6 +881,7 @@ class SetupWizard:
         table.add_row("Cohere", self._mask_secret(config.cohere_api_key))
         table.add_row("OmniRoute", config.omniroute_base_url or "—")
         table.add_row("OmniRoute key", self._mask_secret(config.omniroute_api_key))
+        table.add_row("OpenCode", self._mask_secret(config.opencode_api_key))
         table.add_row("ChatGPT", self._chatgpt_summary())
         table.add_row("Google Code Assist", self._google_code_assist_summary())
         plugin_names = [
@@ -1152,6 +1160,8 @@ class SetupWizard:
             or config.provider == "omniroute"
         ):
             enabled.append("omniroute")
+        if config.opencode_api_key or config.provider == "opencode":
+            enabled.append("opencode")
         if config.provider == "chatgpt" or _chatgpt_logged_in():
             enabled.append("chatgpt")
         if config.provider == "google-code-assist" or _google_code_assist_logged_in():
