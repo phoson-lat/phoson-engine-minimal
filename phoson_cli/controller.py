@@ -874,7 +874,7 @@ class SessionController:
         """The session (and its cost total) changed: re-anchor goal spending."""
         goals = self.__dict__.get("_goals")
         if goals is not None:
-            goals.rebase_costs()
+            goals.rebase_costs(self._session.tree.session_id)
 
     def _goals_changed(self) -> None:
         """A goal changed: make sure the wake loop runs to drive it."""

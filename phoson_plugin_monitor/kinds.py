@@ -379,10 +379,33 @@ class CronKind:
                 return
 
 
+def _host_zone() -> tzinfo | None:
+    """The host's IANA zone (from ``TZ`` or ``/etc/localtime``), if resolvable."""
+    candidates = [os.environ.get("TZ", "").lstrip(":")]
+    try:
+        target = os.path.realpath("/etc/localtime")
+        if "zoneinfo/" in target:
+            candidates.append(target.split("zoneinfo/", 1)[1])
+    except OSError:
+        pass
+    for name in candidates:
+        if name:
+            try:
+                return ZoneInfo(name)
+            except (ZoneInfoNotFoundError, ValueError, OSError):
+                continue
+    return None
+
+
 def _zone(name: Any) -> tzinfo | None:
-    """IANA zone for ``name``; ``None`` (host-local time) when unset."""
+    """IANA zone for ``name``; the host's own zone when unset.
+
+    Resolving the host zone to a real IANA zone keeps DST handling correct
+    (repeated/missing local hours). When it cannot be resolved, ``None`` means
+    plain naive local wall-clock time.
+    """
     if name is None:
-        return None
+        return _host_zone()
     if not isinstance(name, str) or not name:
         raise ValueError(
             "spec.timezone must be an IANA name like 'America/Mexico_City'"

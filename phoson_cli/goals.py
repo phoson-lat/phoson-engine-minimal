@@ -28,6 +28,7 @@ reviewer, the cost reader and the notifier.
 
 import os
 import re
+import sys
 import json
 import time
 import uuid
@@ -139,6 +140,38 @@ class GoalWake:
     kind: str = "goal"
 
 
+def _try_lock(fd: int) -> bool:
+    """Take a non-blocking exclusive lock on ``fd``; False if it is held."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 Reviewer = Callable[[str], Awaitable[str]]
 Notifier = Callable[[str, str], None]
 
@@ -233,14 +266,27 @@ class GoalManager:
         not be "recovered" out from under it just because this one loaded the
         shared file.
         """
+        if not self._needs_recovery:
+            return
+        # Look at what is on disk *now*: the copy loaded at startup may be
+        # stale (another window can have finished or advanced the goal).
+        disk = self._read_disk()
         recovered = False
         for gid in list(self._needs_recovery):
             goal = self._goals.get(gid)
-            if goal is None or not self._interrupted(goal):
-                self._needs_recovery.discard(gid)
-            elif session_id is None or goal.session_id == session_id:
+            if goal is None or not (
+                session_id is None or goal.session_id == session_id
+            ):
+                if goal is None:
+                    self._needs_recovery.discard(gid)
+                continue
+            fresh = self._from_dict(disk[gid]) if gid in disk else None
+            if fresh is not None and asdict(fresh) != self._synced.get(gid):
+                goal.__dict__.update(fresh.__dict__)
+                self._synced[gid] = asdict(goal)
+            self._needs_recovery.discard(gid)
+            if self._interrupted(goal):
                 self._recover(goal)
-                self._needs_recovery.discard(gid)
                 recovered = True
         if recovered:
             self._save()
@@ -249,34 +295,28 @@ class GoalManager:
     def _file_lock(self) -> Iterator[None]:
         """Exclusive cross-process lock around the goals file.
 
-        Raises ``TimeoutError`` (an ``OSError``) if it cannot be taken within
-        ``LOCK_TIMEOUT_S``: the caller keeps its changes pending and retries
-        on the next save instead of writing without the lock.
+        An OS lock (``flock`` / ``msvcrt.locking``) on a side file: it is held
+        for exactly as long as its owner has the descriptor open and is
+        released by the OS if the owner dies, so it can never expire under an
+        active writer. Raises ``TimeoutError`` (an ``OSError``) if it cannot be
+        taken within ``LOCK_TIMEOUT_S``: the caller keeps its changes pending
+        and retries on the next save instead of writing without the lock.
         """
         assert self._path is not None
         lock = self._path.with_suffix(".lock")
-        fd: int | None = None
-        deadline = time.monotonic() + self.LOCK_TIMEOUT_S
-        while True:
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                break
-            except FileExistsError:
-                try:
-                    if time.time() - lock.stat().st_mtime > 10:  # stale lock
-                        lock.unlink(missing_ok=True)
-                        continue
-                except OSError:
-                    pass
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"goals file is locked: {lock}") from None
-                time.sleep(0.02)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
         try:
-            yield
+            deadline = time.monotonic() + self.LOCK_TIMEOUT_S
+            while not _try_lock(fd):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"goals file is locked: {lock}")
+                time.sleep(0.02)
+            try:
+                yield
+            finally:
+                _unlock(fd)
         finally:
-            if fd is not None:
-                os.close(fd)
-                lock.unlink(missing_ok=True)
+            os.close(fd)
 
     def _save(self) -> None:
         """Write this manager's changes, merged with what other windows saved.
@@ -300,9 +340,19 @@ class GoalManager:
                 changed: set[str] = set()
                 for gid, goal in self._goals.items():
                     current = asdict(goal)
-                    if current != self._synced.get(gid):
-                        disk[gid] = current
-                        changed.add(gid)
+                    if current == self._synced.get(gid):
+                        continue
+                    # A goal another window finished stays finished: a stale
+                    # copy (e.g. a late recovery) must not reopen it.
+                    on_disk = disk.get(gid)
+                    if (
+                        on_disk is not None
+                        and on_disk.get("status") in _TERMINAL
+                        and not goal.is_terminal
+                    ):
+                        continue
+                    disk[gid] = current
+                    changed.add(gid)
                 tmp = self._path.with_suffix(".tmp")
                 tmp.write_text(
                     json.dumps({"goals": list(disk.values())}, indent=1),
@@ -323,6 +373,8 @@ class GoalManager:
                 self._goals[gid] = fresh
             else:
                 local.__dict__.update(fresh.__dict__)
+            if self._interrupted(self._goals[gid]):
+                self._needs_recovery.add(gid)
         for gid, goal in self._goals.items():
             self._synced[gid] = asdict(goal)
 
@@ -624,10 +676,14 @@ class GoalManager:
         goal.spent_usd += max(0.0, now - goal.cost_seen)
         goal.cost_seen = now
 
-    def rebase_costs(self) -> None:
-        """The controller switched session: its cost total starts over."""
+    def rebase_costs(self, session_id: str) -> None:
+        """``session_id`` became the controller's session: re-anchor its goals.
+
+        Only that session's goals: the cost total now readable belongs to it,
+        not to goals bound to other sessions.
+        """
         for goal in self._goals.values():
-            if goal.is_active:
+            if goal.is_active and goal.session_id == session_id:
                 goal.cost_seen = self._cost()
 
     def _cost(self) -> float:

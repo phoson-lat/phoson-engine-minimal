@@ -529,16 +529,61 @@ def test_goal_in_another_session_is_not_recovered_by_this_window(tmp_path) -> No
 
 
 def test_save_never_writes_without_the_lock(tmp_path) -> None:
+    import os
+
+    from phoson_cli.goals import _unlock, _try_lock
+
     mgr, _ = make(tmp_path)
     mgr.LOCK_TIMEOUT_S = 0.1
     lock = tmp_path / "goals.lock"
-    lock.write_text("held")  # another process holds it
+    holder = os.open(lock, os.O_CREAT | os.O_RDWR)
+    assert _try_lock(holder)  # another process holds the OS lock...
+    old = lock.stat().st_mtime - 3600
+    os.utime(lock, (old, old))  # ...for a long time: it must not look stale
     goal = mgr.create("g", SESSION)
     assert not (tmp_path / "goals.json").exists()  # nothing written unlocked
-    lock.unlink()
+    _unlock(holder)
+    os.close(holder)
     mgr.pause(goal.id)  # the pending change goes out on the next save
     fresh, _ = make(tmp_path)
     assert fresh.get(goal.id).status == "paused"
+
+
+def test_goal_saved_by_another_window_is_recovered_if_its_owner_dies(
+    tmp_path,
+) -> None:
+    owner, _ = make(tmp_path)
+    other, _ = make(tmp_path)  # loaded before the goal existed
+    goal = owner.create("g", SESSION)
+    drain(owner)  # the owner is mid-turn...
+    other.create("unrelated", "sess-2")  # ...when another window saves (adopts it)
+    assert other.get(goal.id).in_flight
+    # the owner window dies; this one opens the session
+    assert other.pending_wakes(SESSION)[0].text.startswith("[GOAL] start")
+
+
+def test_stale_recovery_never_reopens_a_finished_goal(tmp_path) -> None:
+    window1, _ = make(tmp_path)
+    goal = window1.create("g", SESSION)
+    drain(window1)  # in flight on disk
+    window2, _ = make(tmp_path)  # loads it as interrupted-looking
+    window1.stop(goal.id)  # window 1 finishes it meanwhile
+    assert window2.pending_wakes(SESSION) == []
+    assert window2.get(goal.id).status == "stopped"
+    window2.create("another", "sess-2")  # a later save must not reopen it
+    fresh, _ = make(tmp_path)
+    assert fresh.get(goal.id).status == "stopped"
+    assert fresh.pending_wakes(SESSION) == []
+
+
+def test_rebase_only_touches_the_selected_session(tmp_path) -> None:
+    spent = [10.0]
+    mgr, _ = make(tmp_path, cost=lambda: spent[0])
+    mine = mgr.create("a", SESSION)
+    theirs = mgr.create("b", "sess-2")
+    spent[0] = 3.0  # another session's total became readable
+    mgr.rebase_costs("sess-2")
+    assert theirs.cost_seen == 3.0 and mine.cost_seen == 10.0
 
 
 @pytest.mark.asyncio

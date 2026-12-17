@@ -602,3 +602,33 @@ async def test_cron_waits_the_real_time_across_the_repeated_hour() -> None:
     await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda _tz: now[0])
     assert slept == [30.0]
     assert fired == ["2026-11-01T01:00:00-05:00"]
+
+
+@pytest.mark.asyncio
+async def test_cron_without_timezone_uses_the_hosts_dst_aware_zone(
+    monkeypatch,
+) -> None:
+    """No ``timezone``: the host zone is resolved, so the repeated hour counts."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from phoson_plugin_monitor import kinds
+    from phoson_plugin_monitor.kinds import CronKind
+
+    ny = ZoneInfo("America/New_York")
+    monkeypatch.setattr(kinds, "_host_zone", lambda: ny)
+    now = [datetime(2026, 11, 1, 1, 59, 30, tzinfo=ny, fold=0)]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] = (now[0].astimezone(UTC) + timedelta(seconds=seconds)).astimezone(ny)
+
+    async def fire(_n: str, _k: str, _p: dict) -> None:
+        pass
+
+    defn = MonitorDef(
+        name="m", kind="cron", spec={"expression": "* * * * *", "once": True}
+    )
+    await CronKind.run(defn, fire, sleep_fn=sleep, now_fn=lambda tz: now[0])
+    assert slept == [30.0]
