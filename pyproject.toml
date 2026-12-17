@@ -9,6 +9,7 @@ authors = [
 ]
 dependencies = [
     "anthropic>=0.97.0",
+    "google-genai>=3.9.0",
     "httpx>=0.28.0",
     "openai>=2.32.0",
     "packaging>=24.0",
