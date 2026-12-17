@@ -48,6 +48,7 @@ def test_secret_persistence_map_covers_every_supported_secret() -> None:
         "fireworks_api_key": "FIREWORKS_API_KEY",
         "cohere_api_key": "COHERE_API_KEY",
         "omniroute_api_key": "OMNIROUTE_API_KEY",
+        "opencode_api_key": "OPENCODE_API_KEY",
         "vllm_api_key": "VLLM_API_KEY",
     }
 

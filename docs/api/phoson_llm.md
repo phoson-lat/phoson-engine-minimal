@@ -18,7 +18,7 @@ Unified LLM chat interface providing a normalized API across multiple providers.
 - **Mistral AI** — Mistral Large, Mistral Small, Codestral (Native SDK support)
 - **AWS Bedrock** — Enterprise-grade access to Anthropic, Meta, Mistral models (Native SDK support)
 - **Azure OpenAI** — Enterprise OpenAI deployments with custom URL support
-- **And many others** — Together AI, Cheaper Inference, Perplexity, Fireworks, Cohere, OmniRoute, LM Studio, vLLM
+- **And many others** — Together AI, Cheaper Inference, Perplexity, Fireworks, Cohere, OmniRoute, OpenCode, LM Studio, vLLM
 
 ## Chat Adapters
 
@@ -102,6 +102,7 @@ Many providers use the OpenAI API format. Phoson provides dedicated classes for 
 | `FireworksChat` | Fireworks AI | `FIREWORKS_API_KEY` |
 | `CohereChat` | Cohere | `COHERE_API_KEY` |
 | `OmniRouteChat` | OmniRoute | `OMNIROUTE_API_KEY` (optional) |
+| `OpenCodeChat` | OpenCode Zen / Go (`chat-completions` models only) | `OPENCODE_API_KEY` |
 | `LMStudioChat` | LM Studio | N/A (local) |
 | `VLLMChat` | vLLM | N/A (local) |
 
@@ -380,6 +381,7 @@ Model lookups are case-insensitive and also try `provider/model`, so ids that co
 |---|---|
 | Cost reported by the provider (`usage.cost`, or Perplexity's `usage.cost.total_cost`, which includes search fees) | OpenRouter, Perplexity |
 | Live catalog `GET /public/models` (keyless, cached for 6 h) | Cheaper Inference |
+| Live catalog `GET /models` (keyless, per gateway: Zen / Go, cached for 6 h) | OpenCode |
 | Local price table (`phoson_llm.pricing.PRICES`) | OpenAI, Azure (deployment named after the model), Anthropic, Gemini, Bedrock, Mistral, Alibaba, DeepSeek, xAI, Groq, Together, Fireworks, Cohere, NVIDIA |
 | Not priced (`cost_known=False`) | Ollama, LM Studio, vLLM, OmniRoute, ChatGPT and Code Assist subscriptions |
 
@@ -405,6 +407,7 @@ from phoson_llm import (
     FireworksChat,
     CohereChat,
     OmniRouteChat,
+    OpenCodeChat,
     LMStudioChat,
     VLLMChat,
     AzureChat,

@@ -55,6 +55,7 @@ _CHAT_CLASS_MODULES: Final[dict[str, str]] = {
     "FireworksChat": "phoson_llm.chats.fireworks",
     "CohereChat": "phoson_llm.chats.cohere",
     "OmniRouteChat": "phoson_llm.chats.omniroute",
+    "OpenCodeChat": "phoson_llm.chats.opencode",
     "ChatGPTChat": "phoson_llm.chats.chatgpt",
     "CodeAssistChat": "phoson_llm.chats.code_assist",
 }
@@ -142,6 +143,8 @@ class PhosonConfig:
     cohere_api_key: str | None = None
     omniroute_api_key: str | None = None
     omniroute_base_url: str | None = None
+    opencode_api_key: str | None = None
+    opencode_base_url: str | None = None
     vllm_base_url: str | None = None
     vllm_api_key: str | None = None
     lmstudio_base_url: str | None = None
@@ -638,6 +641,7 @@ _CANONICAL_PROVIDERS: Final[frozenset[str]] = frozenset(
         "nvidia",
         "ollama",
         "omniroute",
+        "opencode",
         "openai",
         "openrouter",
         "perplexity",
@@ -1101,6 +1105,12 @@ def load_config() -> PhosonConfig:
         ),
         omniroute_base_url=_resolve_optional_str(
             "OMNIROUTE_BASE_URL", "omniroute_base_url", fd, d.omniroute_base_url
+        ),
+        opencode_api_key=_resolve_optional_str(
+            "OPENCODE_API_KEY", "opencode_api_key", fd, d.opencode_api_key
+        ),
+        opencode_base_url=_resolve_optional_str(
+            "OPENCODE_BASE_URL", "opencode_base_url", fd, d.opencode_base_url
         ),
         vllm_base_url=_resolve_optional_str(
             "VLLM_BASE_URL", "vllm_base_url", fd, d.vllm_base_url
@@ -1569,6 +1579,7 @@ _SECRET_ENV_BY_KEY: Final[dict[str, str]] = {
     "fireworks_api_key": "FIREWORKS_API_KEY",
     "cohere_api_key": "COHERE_API_KEY",
     "omniroute_api_key": "OMNIROUTE_API_KEY",
+    "opencode_api_key": "OPENCODE_API_KEY",
     "vllm_api_key": "VLLM_API_KEY",
 }
 
@@ -1727,6 +1738,8 @@ def save_config(
         ("cohere_api_key", getattr(config, "cohere_api_key", None)),
         ("omniroute_api_key", getattr(config, "omniroute_api_key", None)),
         ("omniroute_base_url", getattr(config, "omniroute_base_url", None)),
+        ("opencode_api_key", getattr(config, "opencode_api_key", None)),
+        ("opencode_base_url", getattr(config, "opencode_base_url", None)),
         ("vllm_base_url", getattr(config, "vllm_base_url", None)),
         ("vllm_api_key", getattr(config, "vllm_api_key", None)),
         ("lmstudio_base_url", getattr(config, "lmstudio_base_url", None)),
@@ -2142,6 +2155,8 @@ def _credential_providers(config: PhosonConfig) -> list[str]:
         config, "omniroute_base_url", None
     ):
         providers.append("omniroute")
+    if getattr(config, "opencode_api_key", None):
+        providers.append("opencode")
     if getattr(config, "vllm_base_url", None) or getattr(config, "vllm_api_key", None):
         providers.append("vllm")
     if getattr(config, "lmstudio_base_url", None):
@@ -2323,6 +2338,11 @@ def _build_chat_adapter(config: PhosonConfig) -> BaseLLMChat:
         return _chat_class("OmniRouteChat")(
             api_key=config.omniroute_api_key,
             base_url=base_url or config.omniroute_base_url,
+        )
+    if provider == "opencode":
+        return _chat_class("OpenCodeChat")(
+            api_key=config.opencode_api_key,
+            base_url=base_url or config.opencode_base_url,
         )
     if provider == "vllm":
         return _chat_class("VLLMChat")(

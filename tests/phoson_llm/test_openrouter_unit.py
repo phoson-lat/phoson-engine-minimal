@@ -349,3 +349,43 @@ async def test_openrouter_without_provider_cost_stays_unknown() -> None:
     usage = next(e for e in events if isinstance(e, UsageEvent))
     assert usage.cost_usd == 0.0
     assert usage.cost_known is False
+
+
+class _ORCompletionsUsageWithChoices:
+    """Stream shaped like OpenRouter's: ``usage`` rides on the last content
+    chunk, together with ``finish_reason`` (issue #340)."""
+
+    async def create(self, **kwargs):
+        async def _gen():
+            yield _ORChunk(choices=[_ORChoice(None)])
+            yield _ORChunk(
+                choices=[_ORChoice("length")],
+                usage=_ORUsage(prompt_tokens=32, completion_tokens=5, cost=3.556e-06),
+            )
+
+        return _gen()
+
+
+@pytest.mark.asyncio
+async def test_usage_on_a_chunk_that_also_has_choices_is_not_dropped() -> None:
+    """Regression for #340: tokens and the provider-reported cost must survive
+    when ``usage`` shares a chunk with ``choices``."""
+    from types import SimpleNamespace
+
+    chat = OpenRouterChat(api_key="test-key")
+    chat._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=_ORCompletionsUsageWithChoices())
+    )
+
+    events = [
+        e
+        async for e in chat.stream(
+            [Message(role="user", content="hi")],
+            ModelConfig(model="deepseek/deepseek-v4.1-flash-1214"),
+        )
+    ]
+
+    usage = next(e for e in events if isinstance(e, UsageEvent))
+    assert (usage.usage.input, usage.usage.output) == (32, 5)
+    assert usage.cost_usd == pytest.approx(3.556e-06)
+    assert usage.cost_known is True

@@ -42,6 +42,7 @@ _PROVIDERS: dict[str, tuple[str, str]] = {
     "chatgpt": (".chats.chatgpt", "ChatGPTChat"),
     "google-code-assist": (".chats.code_assist", "CodeAssistChat"),
     "omniroute": (".chats.omniroute", "OmniRouteChat"),
+    "opencode": (".chats.opencode", "OpenCodeChat"),
 }
 
 
