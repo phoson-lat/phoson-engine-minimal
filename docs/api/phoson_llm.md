@@ -269,6 +269,30 @@ config = ModelConfig(
 - `ToolUseBlock` — Tool call request
 - `ToolResultBlock` — Tool execution result
 
+### Model modalities
+
+`phoson_llm.capabilities` says which input modalities a model reads, so a host
+can unlock attachments per model and adapters can degrade what a model cannot
+take instead of sending a request the provider rejects.
+
+```python
+from phoson_llm.capabilities import (
+    lookup, set_capabilities, refresh_openrouter_capabilities,
+)
+
+await refresh_openrouter_capabilities()          # OpenRouter /models, cached 6h
+caps = lookup("openrouter", "google/gemini-2.5-pro")
+caps.ordered()                                   # ["text", "image", "audio", "video", "file"]
+set_capabilities("openrouter", "my/model", ["image"])  # pin / override
+```
+
+- A model nobody described is **unknown**, not text-only: `lookup` returns
+  `None` and every block is sent, as before.
+- `OpenRouterChat` reads the catalog before a request that carries media. A
+  block the model does not accept becomes a visible text note
+  (`[image (a.png) omitted: this model does not accept image input]`); videos
+  go out as `video_url` parts.
+
 ### ToolDefinition
 
 ```python

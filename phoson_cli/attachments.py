@@ -16,6 +16,7 @@ from phoson_llm.schemas import (
     VideoBlock,
     DocumentBlock,
 )
+from phoson_llm.capabilities import lookup
 
 # ─── Supported File Extensions ──────────────────────────────────────────────
 
@@ -58,23 +59,54 @@ _PROVIDER_COMPAT_NOTES: dict[str, str] = {
     **{ext: _OFFICE_NOTE for ext in DOCUMENT_EXTS - {".pdf"}},
 }
 _VIDEO_NOTE = (
-    "Video is not sent to the model as media by any provider; it becomes a "
-    "text placeholder."
+    "Video reaches the model as media only on OpenRouter and Gemini models "
+    "that accept it; elsewhere it becomes a text placeholder."
 )
 
 
+def modality_for_suffix(suffix: str) -> str | None:
+    """The input modality a file extension needs (``None`` for plain text)."""
+    if suffix in IMAGE_EXTS:
+        return "image"
+    if suffix in AUDIO_EXTS:
+        return "audio"
+    if suffix in VIDEO_EXTS:
+        return "video"
+    if suffix in DOCUMENT_EXTS:
+        return "file"
+    return None
+
+
 def provider_compat_warning(
-    suffix: str, active_provider: str | None = None
+    suffix: str,
+    active_provider: str | None = None,
+    model: str | None = None,
 ) -> str | None:
     """Return a human-readable warning for a known-degraded file type.
+
+    When the model's modalities are known (OpenRouter's catalog), the answer
+    is about *that model*: a warning if it cannot read the file, none if it
+    can. Otherwise the generic per-provider note applies.
 
     Args:
         suffix: Lowercase file extension (with leading dot).
         active_provider: Currently configured provider, if known.
+        model: Active model id, if known.
 
     Returns:
         A warning message, or ``None`` when the type is broadly safe.
     """
+    need = modality_for_suffix(suffix)
+    if need and active_provider and model:
+        caps = lookup(active_provider, model)
+        if caps is not None:
+            if caps.accepts(need):
+                return None
+            have = ", ".join(m for m in caps.ordered() if m != "text") or "text only"
+            return (
+                f"{model} does not accept {need} input (it takes: {have}); the "
+                f"file will be replaced by a text note."
+            )
     note = _PROVIDER_COMPAT_NOTES.get(suffix)
     if suffix in VIDEO_EXTS:
         note = _VIDEO_NOTE

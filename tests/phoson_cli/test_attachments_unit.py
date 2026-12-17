@@ -81,3 +81,39 @@ def test_attach_rejects_unknown_type(tmp_path: Path) -> None:
 def test_compat_warning_office_file() -> None:
     warning = provider_compat_warning(".docx")
     assert warning is not None and "Bedrock" in warning
+
+
+# ─── model-aware warnings ────────────────────────────────────────────────────
+
+
+def test_warning_follows_the_model_when_its_modalities_are_known() -> None:
+    from phoson_llm import capabilities
+
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("openrouter", "g/video", ["image", "video"])
+        capabilities.set_capabilities("openrouter", "g/text", [])
+        assert provider_compat_warning(".mp4", "openrouter", "g/video") is None
+        assert provider_compat_warning(".png", "openrouter", "g/video") is None
+        warning = provider_compat_warning(".mp3", "openrouter", "g/video")
+        assert warning and "does not accept audio" in warning
+        assert "image, video" in warning
+        text_only = provider_compat_warning(".png", "openrouter", "g/text")
+        assert text_only and "text only" in text_only
+        # unknown model: the generic provider note applies
+        assert "Video reaches" in provider_compat_warning(
+            ".mp4", "openrouter", "g/unlisted"
+        )
+    finally:
+        capabilities.registry.clear()
+
+
+def test_picker_shows_the_extra_modalities() -> None:
+    from phoson_cli.models import ModelOption
+    from phoson_cli.model_picker import _format_meta
+
+    opt = ModelOption(
+        id="g/m", label="m", provider="openrouter", modalities=("image", "video")
+    )
+    assert _format_meta(opt).startswith("img·vid")
+    assert _format_meta(ModelOption(id="x", label="x", provider="p")) == "p"

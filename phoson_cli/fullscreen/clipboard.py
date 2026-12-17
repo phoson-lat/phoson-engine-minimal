@@ -310,7 +310,9 @@ async def paste_image_from_clipboard(
 
     suffix = target.suffix.lower()
     warning = provider_compat_warning(
-        suffix, getattr(app.session.config, "provider", None)
+        suffix,
+        getattr(app.session.config, "provider", None),
+        getattr(app.session.config, "model", None),
     )
     if warning:
         app.sink.notify("warn", warning)

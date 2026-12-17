@@ -191,8 +191,30 @@ def _convert_document_block(block: "DocumentBlock") -> JsonObject:
     }
 
 
-def _convert_content_block(block: "ContentBlock") -> JsonObject:
-    """Converts a Phoson ContentBlock to OpenAI-compatible API format."""
+def modality_omitted(kind: str, name: str | None = None) -> JsonObject:
+    """The visible note that replaces a block the model cannot read."""
+    what = f"{kind} ({name})" if name else kind
+    return {
+        "type": "text",
+        "text": f"[{what} omitted: this model does not accept {kind} input]",
+    }
+
+
+def _convert_content_block(
+    block: "ContentBlock",
+    *,
+    accepts: frozenset[str] | None = None,
+    video_url: bool = False,
+) -> JsonObject:
+    """Converts a Phoson ContentBlock to OpenAI-compatible API format.
+
+    Args:
+        accepts: Input modalities the target model reads, when known. A block
+            of any other modality becomes a text note instead of a request the
+            provider would reject. ``None`` (unknown model) sends everything.
+        video_url: Send ``VideoBlock`` as a ``video_url`` part (OpenRouter).
+            Other backends have no video input and get a text note.
+    """
     from phoson_llm.utils import load_file_as_base64, missing_attachment_placeholder
     from phoson_llm.schemas import (
         TextBlock,
@@ -206,6 +228,16 @@ def _convert_content_block(block: "ContentBlock") -> JsonObject:
 
     if isinstance(block, TextBlock):
         return {"type": "text", "text": block.text}
+
+    if accepts is not None:
+        kind = {
+            ImageBlock: "image",
+            AudioBlock: "audio",
+            VideoBlock: "video",
+        }.get(type(block))
+        if kind is not None and kind not in accepts:
+            name = str(getattr(block, "source", "")).rsplit("/", 1)[-1]
+            return modality_omitted(kind, name)
 
     if isinstance(block, ImageBlock):
         source = block.source
@@ -236,6 +268,8 @@ def _convert_content_block(block: "ContentBlock") -> JsonObject:
                     "text": missing_attachment_placeholder("audio", path),
                 }
             b64 = data.split(",", 1)[-1]
+        elif source.startswith("data:"):
+            b64 = source.split(",", 1)[-1]
         else:
             b64 = source
         return {
@@ -247,13 +281,29 @@ def _convert_content_block(block: "ContentBlock") -> JsonObject:
         }
 
     if isinstance(block, VideoBlock):
-        return {
-            "type": "text",
-            "text": f"[Video not directly supported by this provider: {block.source}]",
-        }
+        if not video_url:
+            return {
+                "type": "text",
+                "text": (
+                    f"[Video not directly supported by this provider: {block.source}]"
+                ),
+            }
+        url = block.source
+        if url.startswith("file://"):
+            path = url[7:]
+            url = load_file_as_base64(path) or ""
+            if not url:
+                return {
+                    "type": "text",
+                    "text": missing_attachment_placeholder("video", path),
+                }
+        return {"type": "video_url", "video_url": {"url": url}}
 
     if isinstance(block, DocumentBlock):
-        return _convert_document_block(block)
+        part = _convert_document_block(block)
+        if part.get("type") == "file" and accepts is not None and "file" not in accepts:
+            return modality_omitted("file", part["file"].get("filename"))  # type: ignore[union-attr]
+        return part
 
     if isinstance(block, (ToolUseBlock, ToolResultBlock)):
         raise TypeError(
@@ -287,7 +337,11 @@ def _reasoning_field(msg: "Message", preserve_thinking: bool | None) -> str | No
 
 
 def _convert_messages(
-    messages: list["Message"], preserve_thinking: bool | None = None
+    messages: list["Message"],
+    preserve_thinking: bool | None = None,
+    *,
+    accepts: frozenset[str] | None = None,
+    video_url: bool = False,
 ) -> list[_MessageDict]:
     """Converts Phoson messages to OpenAI-compatible format.
 
@@ -297,6 +351,9 @@ def _convert_messages(
             ``reasoning_content`` (#134). ``None`` (default) = emit for
             assistant turns that carry reasoning; ``False`` = never emit.
             See :func:`_reasoning_field` for the exact rule.
+        accepts: Modalities the model reads, when known (see
+            :func:`_convert_content_block`).
+        video_url: Send videos as ``video_url`` parts.
     """
     from phoson_llm.schemas import TextBlock, ToolUseBlock, ToolResultBlock
 
@@ -354,7 +411,10 @@ def _convert_messages(
             )
 
         if multimodal_blocks:
-            parts = [_convert_content_block(b) for b in multimodal_blocks]
+            parts = [
+                _convert_content_block(b, accepts=accepts, video_url=video_url)
+                for b in multimodal_blocks
+            ]
             if text_blocks:
                 parts.insert(
                     0, {"type": "text", "text": " ".join(b.text for b in text_blocks)}
@@ -643,6 +703,8 @@ def _build_request_kwargs(
     extra_kwargs: dict[str, Any] | None = None,
     cache: bool = False,
     coalesce_tool_results: bool = False,
+    accepts: frozenset[str] | None = None,
+    video_url: bool = False,
 ) -> dict[str, Any]:
     """Build the kwargs dict for ``chat.completions.create``.
 
@@ -663,7 +725,12 @@ def _build_request_kwargs(
     kwargs: dict[str, Any] = {
         "model": config.model,
         max_tokens_key: config.max_tokens,
-        "messages": _convert_messages(messages, config.preserve_thinking),
+        "messages": _convert_messages(
+            messages,
+            config.preserve_thinking,
+            accepts=accepts,
+            video_url=video_url,
+        ),
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -721,6 +788,8 @@ async def stream_chat_completions(
     extra_kwargs: dict[str, Any] | None = None,
     cache: bool = False,
     coalesce_tool_results: bool = False,
+    accepts: frozenset[str] | None = None,
+    video_url: bool = False,
 ) -> AsyncIterator[LLMEvent]:
     """Stream a response from an OpenAI-compatible Chat Completions endpoint.
 
@@ -752,6 +821,9 @@ async def stream_chat_completions(
         coalesce_tool_results: Fuse consecutive tool results on the cache
             path (Alibaba Model Studio only — see
             :func:`_coalesce_tool_messages`).
+        accepts: Input modalities the model reads, when known; other blocks
+            become text notes. ``None`` sends everything.
+        video_url: Send videos as ``video_url`` parts (OpenRouter).
 
     Yields:
         Phoson ``LLMEvent`` instances in the order documented by
@@ -767,6 +839,8 @@ async def stream_chat_completions(
         extra_kwargs=extra_kwargs,
         cache=cache,
         coalesce_tool_results=coalesce_tool_results,
+        accepts=accepts,
+        video_url=video_url,
     )
 
     text_acc = ""

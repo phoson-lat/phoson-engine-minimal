@@ -45,8 +45,13 @@ def _format_context_length(value: int | None) -> str:
     return str(value)
 
 
+_MODALITY_TAGS = {"image": "img", "audio": "aud", "video": "vid", "file": "file"}
+
+
 def _format_meta(model: ModelOption) -> str:
     parts: list[str] = []
+    if model.modalities:
+        parts.append("·".join(_MODALITY_TAGS.get(m, m) for m in model.modalities))
     if model.pricing:
         parts.append(model.pricing)
     if model.description:
