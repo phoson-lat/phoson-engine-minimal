@@ -27,6 +27,7 @@ from pathlib import Path
 from dataclasses import dataclass
 
 from phoson_agent.tool import tool
+from phoson_agent.procutil import child_env
 
 #: Default and hard caps. Generous enough for real repos, small enough
 #: that a pathological pattern cannot flood the context window.
@@ -354,6 +355,7 @@ def _rg_grep(
             timeout=_RIPGREP_TIMEOUT_S,
             check=False,
             cwd=root,
+            env=child_env(),
         )
     except subprocess.TimeoutExpired:
         return (
@@ -615,6 +617,7 @@ def _rg_glob(root: Path, pattern: str) -> str:
             timeout=_RIPGREP_TIMEOUT_S,
             check=False,
             cwd=root,
+            env=child_env(),
         )
     except subprocess.TimeoutExpired:
         return f"Glob timed out after {_RIPGREP_TIMEOUT_S:.0f}s. Narrow the pattern."

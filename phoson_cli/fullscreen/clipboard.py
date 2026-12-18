@@ -35,6 +35,8 @@ from typing import Any
 from pathlib import Path
 from collections.abc import Callable
 
+from phoson_agent.procutil import child_env
+
 from ..attachments import provider_compat_warning
 
 _IMAGE_MIME_CANDIDATES = ("image/png", "image/jpeg")
@@ -140,6 +142,7 @@ async def _run_command(command: list[str]) -> bytes | None:
     try:
         proc = await asyncio.create_subprocess_exec(
             *command,
+            env=child_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -227,6 +230,7 @@ async def _run_copy_command(command: list[str], text: str) -> bool:
         # selection and would otherwise keep them (and us) open.
         proc = await asyncio.create_subprocess_exec(
             *command,
+            env=child_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
