@@ -65,6 +65,10 @@ PROJECT_SKILL_DIRS: Final[tuple[str, ...]] = (
 #: Default user-global skills directory.
 DEFAULT_USER_SKILLS_DIR: Final[Path] = Path("~/.phoson/skills")
 
+#: Built-in skills shipped with the engine (lowest precedence, overridable by
+#: project or user skills with the same name).
+BUILTIN_SKILLS_DIR: Final[Path] = Path(__file__).resolve().parent / "builtin_skills"
+
 #: How deep under a skills root a ``SKILL.md`` may sit. Depth 1 is the
 #: canonical ``skills/<name>/SKILL.md``; deeper levels support the nested
 #: layouts marketplaces publish (``skills/<pack>/skills/<name>/SKILL.md``).
@@ -116,6 +120,7 @@ class SkillMeta:
     path: Path
     root: Path
     source: str
+    surfaces: tuple[str, ...] = ()
 
 
 def _read_text(path: Path) -> str | None:
@@ -207,12 +212,18 @@ def _load_skill(path: Path, source: str) -> SkillMeta | None:
     if len(description) > MAX_DESCRIPTION_CHARS:
         description = description[: MAX_DESCRIPTION_CHARS - 1].rstrip() + "…"
 
+    raw_surfaces = (front.get("surfaces") or "").strip()
+    surfaces = tuple(
+        s.strip().lower() for s in raw_surfaces.split(",") if s.strip()
+    )
+
     return SkillMeta(
         name=name,
         description=description,
         path=path,
         root=root,
         source=source,
+        surfaces=surfaces,
     )
 
 
@@ -275,12 +286,14 @@ def skill_search_paths(
         (root / relative, relative) for relative in PROJECT_SKILL_DIRS
     ]
     candidates.append((home, "~/.phoson/skills"))
+    candidates.append((BUILTIN_SKILLS_DIR, "builtin"))
     return [(path, label) for path, label in candidates if path.is_dir()]
 
 
 def discover_skills(
     cwd: Path | None = None,
     user_dir: Path | None = None,
+    surface: str | None = None,
 ) -> list[SkillMeta]:
     """Discover every available skill, deduplicated and sorted by name.
 
@@ -314,6 +327,10 @@ def discover_skills(
                 continue
             if skill.name in by_name:
                 continue  # earlier (higher-precedence) location wins
+            if skill.surfaces:
+                norm = (surface or "").strip().lower()
+                if not norm or norm not in skill.surfaces:
+                    continue
             by_name[skill.name] = skill
             if len(by_name) >= MAX_SKILLS:
                 _LOGGER.warning(
@@ -390,15 +407,21 @@ _INDEX_TEMPLATE: Final[str] = (
 def render_skill_index(
     skills: list[SkillMeta],
     max_tokens: int = DEFAULT_INDEX_MAX_TOKENS,
+    surface: str | None = None,
 ) -> str:
     """Render the system-prompt index block (``""`` when there are no skills).
 
     One line per skill (``- name: description``) inside a short framing
-    that tells the model how to load one. Capped at *max_tokens*: entries
-    are dropped from the end (never truncated mid-line into a half
-    sentence) and the omission is stated explicitly, so the model is never
-    told about a skill it cannot see the trigger for.
+    that tells the model how to load one. When *surface* is given (e.g.
+    ``"desktop"`` or ``"cli"``), skills that declare ``surfaces:`` in their
+    frontmatter are included only when that surface matches. Capped at
+    *max_tokens*: entries are dropped from the end (never truncated mid-line
+    into a half sentence) and the omission is stated explicitly, so the model
+    is never told about a skill it cannot see the trigger for.
     """
+    if surface:
+        norm = surface.strip().lower()
+        skills = [s for s in skills if not s.surfaces or norm in s.surfaces]
     if not skills:
         return ""
 

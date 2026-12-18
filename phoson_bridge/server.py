@@ -236,7 +236,12 @@ class SessionManager:
         self.on_wake_turn_done: Callable[[str], None] | None = None
 
     # -- lifecycle ------------------------------------------------------------
-    def create(self, peer_name: str = "", peer_team: str = "default") -> str:
+    def create(
+        self,
+        peer_name: str = "",
+        peer_team: str = "default",
+        surface: str = "cli",
+    ) -> str:
         """Reserve a session. Does NOT build the ``PhosonRepl`` (≈1.7 s).
 
         Building it here blocked the event loop before the sidecar started reading
@@ -254,6 +259,7 @@ class SessionManager:
         # several agents and other workspaces share the team bus.
         config.peer_name = peer_name
         config.peer_team = peer_team
+        config.surface = surface if surface in ("desktop", "cli") else "cli"
         sink = GuiSink(key, self._emit)
         confirmation = GuiConfirmation(key, self.request_user)
         # The sink can read the live title from the tree (`on_session_title` hook).
@@ -414,7 +420,7 @@ class SessionManager:
             return next(iter(self._pending))
         if self._repls:
             return next(iter(self._repls))
-        return self.create()
+        return self.create(surface="desktop")
 
     async def close_all(self) -> None:
         for key in list(self._building) + list(self._pending) + list(self._repls):
@@ -603,7 +609,7 @@ class Bridge:
         # *Reserved* initial session: the `PhosonRepl` is built in a thread the
         # first time someone needs it (`SessionManager.get`), so that the sidecar
         # starts reading stdin without paying for the engine startup.
-        self._default_session = self.sessions.create()
+        self._default_session = self.sessions.create(surface="desktop")
         # Generation speed (tok/s) of the last closed turn per session: the sink
         # publishes it (`session.turn.metrics`) and `_metrics` attaches it to the
         # metrics block the UI already consumes.
@@ -1061,7 +1067,8 @@ class Bridge:
 
     async def _session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
-        key = self.sessions.create(peer_name, peer_team)
+        surface = str(params.get("surface") or "cli").strip().lower()
+        key = self.sessions.create(peer_name, peer_team, surface=surface)
         # The process cwd is the sidecar's workspace (one per project).
         # Metrics are sent right away (zeroed, without building the engine): the
         # composer's model chip comes from them, and without this a new session
@@ -1252,7 +1259,8 @@ class Bridge:
 
     async def _session_open(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
-        key = self.sessions.create(peer_name, peer_team)
+        surface = str(params.get("surface") or "cli").strip().lower()
+        key = self.sessions.create(peer_name, peer_team, surface=surface)
         repl = await self.sessions.get(key)
         ok = await repl.load_session(params["id"])
         if not ok:

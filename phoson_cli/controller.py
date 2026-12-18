@@ -1447,6 +1447,7 @@ class SessionController:
                 # Same frozen block the next request will carry, once the
                 # session has made one; before that, a live read is fine.
                 env_block=self._cached_env_block(target),
+                surface=getattr(self.config, "surface", "cli"),
             ),
             tools=self.summarizer.tool_definitions,
         )
@@ -1666,6 +1667,7 @@ class SessionController:
                     engine_prompt_tools(self.engine),
                     env_block=await self._session_env_block(),
                     project=Path(self._session_cwd()),
+                    surface=getattr(self.config, "surface", "cli"),
                 ),
                 # Stable per-conversation key: OpenRouter uses it for sticky
                 # routing so the upstream prompt cache stays warm (G2 / #69).
@@ -2054,6 +2056,7 @@ class SessionController:
         return build_system_prompt(
             engine_prompt_tools(self.engine),
             project=Path(self._session_cwd()),
+            surface=getattr(self.config, "surface", "cli"),
         )
 
     def _reset_session(self) -> None:

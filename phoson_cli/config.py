@@ -246,6 +246,8 @@ class PhosonConfig:
     # peers_data_dir; peers_max_hops bounds agent-to-agent forwarding.
     peer_name: str = ""
     peer_team: str = "default"
+    # Runtime surface hosting the session: "cli" (default) or "desktop".
+    surface: str = "cli"
     peers_data_dir: Path = Path("~/.phoson/peers/").expanduser()
     peers_max_hops: int = 4
     # Official SSH plugin (#169): run commands and move files on remote hosts

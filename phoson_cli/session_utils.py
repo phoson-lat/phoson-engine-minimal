@@ -367,6 +367,7 @@ def build_system_prompt(
     env_block: str | None = None,
     project: Path | None = None,
     autonomous: bool = False,
+    surface: str = "cli",
 ) -> str:
     """Build the system prompt for the loaded tools.
 
@@ -451,8 +452,30 @@ def build_system_prompt(
     skills_block = ""
     if "skill" in tool_names:
         skills_block = render_skill_index(
-            discover_skills(),
+            discover_skills(surface=surface),
             max_tokens=skills_max_tokens or _SKILLS_MAX_TOKENS_DEFAULT,
+            surface=surface,
+        )
+    if (surface or "").strip().lower() == "desktop":
+        skills_block += (
+            "\n\n# Visual responses (Phoson Desktop)\n"
+            "You are running inside **Phoson Desktop**, which renders fenced "
+            "```` ```openui ```` blocks natively as interactive React components "
+            "(cards, KPIs, progress bars, tables, notices). Whenever the user "
+            "asks for a summary, KPIs, metrics, status report, dashboard, "
+            "comparison, or structured table, present the structured part in an "
+            "```` ```openui ```` block instead of plain Markdown tables.\n"
+            "Syntax: line-oriented OpenUI Lang with straight double quotes "
+            '(`"..."`), positional arguments, and a top-level `root`.\n'
+            "- `Stack(direction, gap, children)` — "
+            '`"col"`|`"row"`, `"sm"`|`"md"`|`"lg"`\n'
+            "- `Card(title, children)`\n"
+            "- `Text(text, variant)` — "
+            '`"body"`|`"muted"`|`"heading"`|`"metric"` (optional)\n'
+            '- `Notice(kind, message)` — kind: `"info"`|`"warn"`|`"error"`\n'
+            "- `KeyValue(items)` — items: `[{ key, value }]`\n"
+            "- `Progress(label, percent, detail)` — percent: `0`–`100`\n"
+            "- `Table(columns, rows)` — columns: `string[]`, rows: `string[][]`"
         )
 
     # Agent-controlled compaction guidance (#147): only advertised when the
