@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.71.1 (2026-12-18)
+
+Switching models in the middle of a conversation no longer breaks it when the new model cannot read what is already there, and commands run from the packaged binary use the system's libraries again.
+
+### Feat
+
+- **llm**: each model is sent only the media it can read. Images, audio, video and files it cannot read become a short text note in that request; the stored conversation keeps the originals, so switching back to a capable model restores them. `/model` warns when the new model cannot read something already in the conversation. The check covers every provider, and you can declare what a model reads with `modalities` in `models.json` (also honoured by `-p` runs and sub-agents). Readable text files a model rejects as files are sent as plain text. ([#346](https://github.com/phoson-lat/phoson-engine-minimal/pull/346))
+
+### Fix
+
+- **cli**: commands run through `bash`, the search tools and the clipboard helpers no longer inherit the packaged binary's own library path, which made tools such as `ffmpeg` load the bundle's copies of system libraries and print warnings. ([#347](https://github.com/phoson-lat/phoson-engine-minimal/pull/347))
+
 ## v0.71.0 (2026-12-17)
 
 The agent can work toward a goal for hours or days under an independent reviewer, run on cron schedules, and read images, audio, video and PDFs wherever the model supports them.
