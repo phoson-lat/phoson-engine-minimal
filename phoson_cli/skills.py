@@ -213,9 +213,7 @@ def _load_skill(path: Path, source: str) -> SkillMeta | None:
         description = description[: MAX_DESCRIPTION_CHARS - 1].rstrip() + "…"
 
     raw_surfaces = (front.get("surfaces") or "").strip()
-    surfaces = tuple(
-        s.strip().lower() for s in raw_surfaces.split(",") if s.strip()
-    )
+    surfaces = tuple(s.strip().lower() for s in raw_surfaces.split(",") if s.strip())
 
     return SkillMeta(
         name=name,
