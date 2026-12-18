@@ -633,6 +633,9 @@ class Bridge:
             "goal.pause": self._goal_pause,
             "goal.resume": self._goal_resume,
             "goal.stop": self._goal_stop,
+            "cron.list": self._cron_list,
+            "cron.add": self._cron_add,
+            "cron.rm": self._cron_rm,
             "shell.run": self._shell_run,
             "session.undo": self._session_undo,
             "session.rewind": self._session_rewind,
@@ -1438,6 +1441,104 @@ class Bridge:
             raise ValueError("there is no goal to act on")
         self._goal_changed(key)
         return {"goal": self._goal_view(goals.stop(goal.id) or goal)}
+
+    # -- cron monitors (`/cron`) -------------------------------------------
+    # Expone los monitores de tipo `cron` de `phoson-plugin-monitor` para que
+    # la GUI pueda listarlos, añadirlos y eliminarlos sin depender de comandos
+    # de texto. Si el plugin no está cargado, `cron.list` devuelve
+    # `available: false` y las mutaciones lanzan un error explícito.
+
+    async def _monitor_plugin_of(self, params: dict[str, Any]) -> tuple[Any, str, str]:
+        key = str(params["sessionId"])
+        repl = await self.sessions.get(key)
+        loaded = list(getattr(repl.engine, "_loaded_plugins", []))
+        plugin = next(
+            (p for p in loaded if getattr(p, "name", "") == "phoson-plugin-monitor"),
+            None,
+        )
+        session_id = str(getattr(repl.tree, "session_id", "") or "")
+        return plugin, session_id, key
+
+    @staticmethod
+    def _cron_view(monitor: Any) -> dict[str, Any]:
+        spec = getattr(monitor, "spec", None) or {}
+        return {
+            "name": monitor.name,
+            "expression": str(spec.get("expression") or ""),
+            "prompt": str(spec.get("prompt") or ""),
+            "timezone": str(spec.get("timezone") or ""),
+            "running": bool(getattr(monitor, "is_running", False)),
+            "fireCount": int(getattr(monitor, "fire_count", 0)),
+        }
+
+    def _cron_changed(self, key: str) -> None:
+        self._emit("cron.changed", {"sessionId": key}, life=False)
+
+    async def _cron_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        plugin, _session_id, key = await self._monitor_plugin_of(params)
+        if plugin is None:
+            return {"sessionId": key, "available": False, "jobs": []}
+        plugin.initialize()
+        jobs = [
+            m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"
+        ]
+        return {
+            "sessionId": key,
+            "available": True,
+            "jobs": [self._cron_view(j) for j in jobs],
+        }
+
+    async def _cron_add(self, params: dict[str, Any]) -> dict[str, Any]:
+        import hashlib
+
+        plugin, session_id, key = await self._monitor_plugin_of(params)
+        if plugin is None:
+            raise ValueError("monitors plugin is not enabled")
+        expression = str(params.get("expression") or "").strip()
+        prompt = str(params.get("prompt") or "").strip()
+        timezone = str(params.get("timezone") or "").strip()
+        if not expression:
+            raise ValueError("expression is required")
+        if not prompt:
+            raise ValueError("prompt is required")
+        plugin.initialize()
+        spec: dict[str, Any] = {"expression": expression, "prompt": prompt}
+        if timezone:
+            spec["timezone"] = timezone
+        digest = hashlib.sha1(f"{expression}|{prompt}".encode()).hexdigest()
+        name = str(params.get("name") or "").strip() or f"cron-{digest[:6]}"
+        result = await plugin._register_monitor(
+            name,
+            "cron",
+            spec,
+            lambda sid=session_id: sid,
+        )
+        if isinstance(result, str) and result.startswith("Error"):
+            raise ValueError(result)
+        self._cron_changed(key)
+        jobs = [
+            m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"
+        ]
+        job = next((m for m in jobs if m.name == name), None)
+        return {
+            "sessionId": key,
+            "message": str(result),
+            "job": self._cron_view(job) if job is not None else None,
+        }
+
+    async def _cron_rm(self, params: dict[str, Any]) -> dict[str, Any]:
+        plugin, _session_id, key = await self._monitor_plugin_of(params)
+        if plugin is None:
+            raise ValueError("monitors plugin is not enabled")
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise ValueError("name is required")
+        plugin.initialize()
+        result = await plugin._stop_monitor(name)
+        if isinstance(result, str) and result.startswith("Error"):
+            raise ValueError(result)
+        self._cron_changed(key)
+        return {"sessionId": key, "removed": True, "name": name, "message": str(result)}
 
     async def _turn_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         return {
