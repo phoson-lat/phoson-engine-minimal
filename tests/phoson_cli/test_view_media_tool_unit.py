@@ -115,12 +115,13 @@ def test_refuses_what_the_active_model_cannot_read(tmp_path) -> None:
     assert isinstance(_run(png, provider), MediaToolResult)
 
 
-def test_unknown_models_and_other_providers_are_not_blocked(tmp_path) -> None:
+def test_unknown_models_are_not_blocked_and_declared_ones_are(tmp_path) -> None:
     wav = tmp_path / "a.wav"
     wav.write_bytes(b"RIFF")
     assert isinstance(_run(wav, lambda: ("openrouter", "g/unlisted")), MediaToolResult)
-    capabilities.set_capabilities("gemini", "g/m", [])
-    assert isinstance(_run(wav, lambda: ("gemini", "g/m")), MediaToolResult)
+    capabilities.set_capabilities("ollama", "q/text", [])
+    refused = _run(wav, lambda: ("ollama", "q/text"))
+    assert isinstance(refused, str) and "does not accept audio" in refused
 
 
 def test_a_failing_model_provider_does_not_block_the_tool(tmp_path) -> None:

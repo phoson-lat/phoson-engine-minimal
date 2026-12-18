@@ -119,20 +119,20 @@ def test_picker_shows_the_extra_modalities() -> None:
     assert _format_meta(ModelOption(id="x", label="x", provider="p")) == "p"
 
 
-def test_registry_claims_are_limited_to_the_adapter_that_enforces_them() -> None:
+def test_warnings_follow_the_registry_for_any_provider() -> None:
     from phoson_llm import capabilities
 
     capabilities.registry.clear()
     try:
-        capabilities.set_capabilities("gemini", "g/m", ["video"])
-        # Gemini ignores the registry: the generic note must not be suppressed.
+        capabilities.set_capabilities("ollama", "q/text", [])
+        warning = provider_compat_warning(".png", "ollama", "q/text")
+        assert warning and "does not accept image" in warning
+        # a provider/model nobody described keeps the generic note
         assert provider_compat_warning(".mp4", "gemini", "g/m") is not None
+        # OpenRouter parses files itself, whatever the model says
         capabilities.set_capabilities("openrouter", "g/text", [])
-        # OpenRouter parses files itself, whatever the model says.
-        assert provider_compat_warning(".pdf", "openrouter", "g/text") is not None
-        assert "does not accept" not in (
-            provider_compat_warning(".pdf", "openrouter", "g/text") or ""
-        )
+        pdf = provider_compat_warning(".pdf", "openrouter", "g/text")
+        assert pdf is not None and "does not accept" not in pdf
     finally:
         capabilities.registry.clear()
 

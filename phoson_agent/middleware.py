@@ -70,6 +70,51 @@ class AgentMiddleware(ABC):
         return None
 
 
+class ModalityGateMiddleware(AgentMiddleware):
+    """Send a model only the media it can read.
+
+    After ``/model`` switches to a model without a modality (a text-only model
+    in a conversation that already holds images, say), the provider would
+    reject the request. This middleware swaps each unreadable block for a text
+    note *in the request only*: ``wrap_llm_call`` hands the next layer a copy
+    and the engine's history keeps the originals, so switching back to a
+    capable model restores them. Models the capability registry knows nothing
+    about are sent everything, as before.
+
+    Args:
+        provider: Zero-arg callable returning the active provider name. Read
+            on every call because ``/model`` can change it mid-session.
+    """
+
+    def __init__(self, provider: Callable[[], str]) -> None:
+        self._provider = provider
+
+    async def wrap_llm_call(
+        self,
+        call_next: LLMCallNext,
+        messages: list[Message],
+        config: ModelConfig,
+    ) -> AsyncIterator[LLMEvent]:
+        from phoson_llm.capabilities import (
+            has_media,
+            gate_messages,
+            refresh_openrouter_capabilities,
+        )
+
+        try:
+            provider = self._provider()
+            if provider == "openrouter" and has_media(messages):
+                # The adapter refreshes the catalog only when media is left in
+                # the request, which this gate may have just removed: a stale
+                # entry would then never be corrected. Cached, best effort.
+                await refresh_openrouter_capabilities()
+            gated, _ = gate_messages(messages, provider, config.model)
+        except Exception:  # noqa: BLE001 - the gate must never block a request
+            gated = messages
+        async for event in call_next(gated, config):
+            yield event
+
+
 class RetryMiddleware(AgentMiddleware):
     """Middleware to automatically retry LLM calls on errors.
 

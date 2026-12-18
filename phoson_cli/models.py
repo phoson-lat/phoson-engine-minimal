@@ -6,7 +6,9 @@ two sections:
 - ``models``:    user-defined model overrides. Keys are bare model ids
   (as used in ``provider/model`` strings, e.g. ``"qwen3.8-27b"``).
   Supported fields: ``context_window`` (int), ``label`` (str),
-  ``description`` (str). User values always win over fetched data.
+  ``description`` (str), ``modalities`` (list of ``image``/``audio``/
+  ``video``/``file``: what the model reads beyond text). User values always
+  win over fetched data.
 - ``providers``: non-sensitive provider settings, e.g.
   ``{"openrouter": {"default_model": "qwen3.8-27b"}}`` and
   ``"base_url"`` overrides for OpenAI-compatible endpoints
@@ -221,6 +223,39 @@ def user_model_overrides(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if isinstance(value, dict):
             out[str(key)] = value
     return out
+
+
+def user_modalities(data: dict[str, Any]) -> dict[str, list[str]]:
+    """Input modalities the user declared per model (``modalities`` field).
+
+    ``{"qwen3:8b": {"modalities": ["text"]}}`` marks a model as text-only;
+    ``["image"]`` adds vision. Anything that is not a list of strings is
+    ignored, and ``text`` is implied.
+    """
+    out: dict[str, list[str]] = {}
+    for key, entry in user_model_overrides(data).items():
+        value = entry.get("modalities")
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            out[key] = list(value)
+    return out
+
+
+def apply_modality_declarations(
+    provider: str, data: dict[str, Any] | None = None
+) -> None:
+    """Register the ``modalities`` the user declared for ``provider``'s models.
+
+    Replaces earlier declarations for that provider, so a line removed from
+    ``models.json`` stops applying. Shared by the interactive session and
+    one-shot runs (and so by the sub-agents built from either); never raises.
+    """
+    from phoson_llm.capabilities import declare_capabilities
+
+    try:
+        declared = user_modalities(load_models_file() if data is None else data)
+    except Exception:  # noqa: BLE001 - a bad file must not break a run or a switch
+        return
+    declare_capabilities(provider, declared)
 
 
 def user_context_window(data: dict[str, Any], model: str) -> int | None:

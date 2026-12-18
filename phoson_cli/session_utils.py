@@ -22,6 +22,7 @@ from phoson_agent.middleware import (
     AgentMiddleware,
     DoomLoopMiddleware,
     BudgetNoticeMiddleware,
+    ModalityGateMiddleware,
     EnvironmentalContextMiddleware,
 )
 from phoson_agent.permissions import PermissionMiddleware
@@ -931,6 +932,9 @@ def build_middlewares(
       circuits an identical looping call without triggering an interactive
       permission prompt; it only counts real tool-handler errors (permission
       refusals never reach its ``on_after_tool``).
+    - **ModalityGate** sends the model only the media it can read (the rest
+      becomes a text note in that request; the history is untouched). It wraps
+      the LLM call only, so its position is inert for the tool hooks.
     - **Permission** is always present and always **last** — it is the
       security gate (``deny``/``ask``/``allow`` + allow-patterns) and must
       never be omitted for any engine, REPL, one-shot or sub-agent.
@@ -960,6 +964,10 @@ def build_middlewares(
             run_budget_seconds=config.run_budget_seconds,
         )
     )
+    # Media the active model cannot read becomes a text note in the request
+    # (never in the history). ``config.provider`` is read on every call: /model
+    # mutates the same config object mid-session.
+    chain.append(ModalityGateMiddleware(lambda: config.provider))
     if config.loop_detect_n > 0:
         chain.append(
             DoomLoopMiddleware(n=config.loop_detect_n, mode=config.loop_detect_mode)
