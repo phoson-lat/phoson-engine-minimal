@@ -113,8 +113,9 @@ def build_engine_runtime(
         engine_factory: Engine constructor; callers pass their module-level
             ``AgentEngine`` so tests patching it at the call site still work.
     """
-    tools = build_tools()
-    tools_dict = build_tools_dict()
+    surface = getattr(config, "surface", "cli")
+    tools = build_tools(surface=surface)
+    tools_dict = build_tools_dict(surface=surface)
     # What the user declared a model reads (``models.json``) must also reach
     # one-shot runs and the sub-agents built from this chain.
     apply_modality_declarations(config.provider)

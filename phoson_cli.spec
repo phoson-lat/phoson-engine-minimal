@@ -91,6 +91,12 @@ HIDDEN_IMPORTS.extend(collect_submodules("tiktoken_ext"))
 
 # ── Data files ────────────────────────────────────────────────────────────────
 DATA_FILES = [("phoson_cli/phos-ascii.txt", "phoson_cli")]
+# Built-in skills are read from the filesystem by skill_search_paths().
+DATA_FILES += [
+    (str(p), p.parent.relative_to(ROOT).as_posix())
+    for p in (ROOT / "phoson_cli" / "builtin_skills").rglob("*")
+    if p.is_file()
+]
 DATA_FILES += collect_data_files("tiktoken_ext", include_py_files=True)
 
 # Bundle the BPE ranks the CLI uses, so the binary never downloads them on

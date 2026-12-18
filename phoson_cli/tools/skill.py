@@ -28,9 +28,9 @@ from phoson_agent.tool import tool
 from phoson_cli.skills import find_skill, discover_skills, load_skill_body
 
 
-def _skill(name: str) -> str:
+def _skill(name: str, surface: str | None = None) -> str:
     """Resolve *name* and return its instructions, or a helpful error."""
-    available = discover_skills()
+    available = discover_skills(surface=surface)
     if not available:
         return (
             "No skills are available. Skills are directories containing a"
