@@ -1479,7 +1479,9 @@ class Bridge:
         if plugin is None:
             return {"sessionId": key, "available": False, "jobs": []}
         plugin.initialize()
-        jobs = [m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"]
+        jobs = [
+            m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"
+        ]
         return {
             "sessionId": key,
             "available": True,
@@ -1514,7 +1516,9 @@ class Bridge:
         if isinstance(result, str) and result.startswith("Error"):
             raise ValueError(result)
         self._cron_changed(key)
-        jobs = [m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"]
+        jobs = [
+            m for m in plugin._visible_monitors() if getattr(m, "kind", "") == "cron"
+        ]
         job = next((m for m in jobs if m.name == name), None)
         return {
             "sessionId": key,
