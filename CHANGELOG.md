@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.72.0 (2026-12-18)
+
+The bridge now exposes the 0.71 capabilities to Phoson Desktop: goals, media previews, generation speed, the OpenCode provider and an output-token cap.
+
+### Feat
+
+- **bridge**: goals (`goal.list`, `goal.start`, `goal.pause`, `goal.resume`, `goal.stop`) on the controller's `GoalManager`, plus a `goals.changed` notification after every mutation and every end of turn, so a front end can list and control `/goal` runs.
+- **bridge**: `fs.readMedia` reads a local audio, video or PDF file as base64 like `fs.readImage` does for images (32 MB cap); `fs.readImage` keeps its image-only behaviour.
+- **bridge**: tokens per second of the last turn, with the CLI's done-line math, in `session.metrics` (`tokensPerSecond`, `tokensPerSecondEstimated`).
+- **bridge**: the `opencode` provider is reported as configured when its key or base URL is set.
+- **bridge**: `max_output_tokens` can be set from the app (`config.set`); a negative value is normalized to `0` (the engine default).
+
 ## v0.71.1 (2026-12-18)
 
 Switching models in the middle of a conversation no longer breaks it when the new model cannot read what is already there, and commands run from the packaged binary use the system's libraries again.
