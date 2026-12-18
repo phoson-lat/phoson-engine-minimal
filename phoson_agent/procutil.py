@@ -40,6 +40,7 @@ the wrong group can reach the host process (the test runner included).
 """
 
 import os
+import sys
 import signal
 import subprocess
 from typing import TypedDict
@@ -276,6 +277,37 @@ def kill_process_group(pgid: int | None) -> None:
         _killpg(pgid, _sigkill())
     except (ProcessLookupError, PermissionError, OSError):
         pass
+
+
+_LIBRARY_PATH_VARS = (
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+)
+
+
+def child_env(env: dict[str, str] | None = None) -> dict[str, str] | None:
+    """The environment for a child process, or ``None`` to inherit as-is.
+
+    A PyInstaller binary's bootloader prepends its own library directory to
+    ``LD_LIBRARY_PATH`` (``DYLD_LIBRARY_PATH`` on macOS) and keeps what the user
+    had in ``<NAME>_ORIG``. Children inherit that path and load the bundle's
+    copies of system libraries (``libncursesw``, ``libstdc++``, ``libssl``…)
+    instead of their own, which prints warnings or breaks tools such as
+    ``ffmpeg`` or ``git``. For a frozen process this restores the original
+    values (or drops the variable when there was none); otherwise it returns
+    ``None`` and nothing changes.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    out = dict(os.environ if env is None else env)
+    for name in _LIBRARY_PATH_VARS:
+        original = out.pop(f"{name}_ORIG", None)
+        if original:
+            out[name] = original
+        else:
+            out.pop(name, None)
+    return out
 
 
 class SessionKwargs(TypedDict, total=False):

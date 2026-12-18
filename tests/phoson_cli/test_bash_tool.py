@@ -457,3 +457,18 @@ async def test_bash_timeout_override_real_e2e() -> None:
     cmd = f'{sys.executable} -c "import time; time.sleep(2)"'
     out = await bash_module.bash.handler({"command": cmd, "timeout": 0.5})
     assert "timed out" in out.lower()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell and library path")
+@pytest.mark.asyncio
+async def test_bash_children_do_not_inherit_the_bundle_library_path(
+    monkeypatch,
+) -> None:
+    """A frozen binary must not leak its own libraries into the commands it runs."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_internal")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib/mine")
+
+    out = await _run_bash("echo ${LD_LIBRARY_PATH-unset}")
+    assert "/usr/lib/mine" in out
+    assert "_internal" not in out

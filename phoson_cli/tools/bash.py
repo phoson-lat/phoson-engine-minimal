@@ -21,7 +21,7 @@ from collections import deque
 
 from phoson_agent.tool import tool
 from phoson_agent.detach import detach_requested
-from phoson_agent.procutil import session_kwargs, kill_process_tree
+from phoson_agent.procutil import child_env, session_kwargs, kill_process_tree
 
 from ._timeouts import sanitize_timeout
 from ..ui_protocols import ConfirmationService
@@ -173,6 +173,7 @@ async def _run_bash(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=child_env(),
             **session_kwargs(),
         )
     except OSError as exc:
@@ -265,6 +266,7 @@ async def _run_background(command: str, record: Any, limit: float) -> str:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            env=child_env(),
             **session_kwargs(),
         )
         assert proc.stdout is not None

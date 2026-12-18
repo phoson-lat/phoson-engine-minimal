@@ -455,3 +455,47 @@ def test_public_api_is_complete() -> None:
 def test_every_exported_name_exists() -> None:
     for name in procutil.__all__:
         assert hasattr(procutil, name), name
+
+
+# ─── child_env: the PyInstaller library-path leak ────────────────────────────
+
+
+def test_child_env_inherits_when_not_frozen(monkeypatch) -> None:
+    from phoson_agent.procutil import child_env
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/anything")
+    assert child_env() is None
+
+
+def test_child_env_restores_the_original_library_path_when_frozen(
+    monkeypatch,
+) -> None:
+    from phoson_agent.procutil import child_env
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_internal:/usr/lib/custom")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib/custom")
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    env = child_env()
+    assert env is not None
+    assert env["LD_LIBRARY_PATH"] == "/usr/lib/custom"
+    assert "LD_LIBRARY_PATH_ORIG" not in env
+    assert env["PATH"] == "/usr/bin"  # the rest is untouched
+    assert os.environ["LD_LIBRARY_PATH"].startswith("/bundle")  # no mutation
+
+
+def test_child_env_drops_the_variable_when_the_user_had_none(monkeypatch) -> None:
+    from phoson_agent.procutil import child_env
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_internal")
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/_internal")
+    monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "")
+
+    env = child_env()
+    assert env is not None
+    assert "LD_LIBRARY_PATH" not in env
+    assert "DYLD_LIBRARY_PATH" not in env  # an empty ORIG means "was unset"
