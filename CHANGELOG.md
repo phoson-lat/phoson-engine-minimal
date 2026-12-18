@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 and uses [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## v0.71.0 (2026-12-17)
+
+The agent can work toward a goal for hours or days under an independent reviewer, run on cron schedules, and read images, audio, video and PDFs wherever the model supports them.
+
+### Feat
+
+- **cli**: `/goal <objective>` keeps the agent working on an objective across many turns. When it claims completion, a fresh reviewer sub-agent (read and search tools plus `bash`, no edit tools; `bash` is not sandboxed) checks the work and either approves it or sends it back; a checkpoint review also runs every 10 turns (`--review-every`) and the goal pauses after 5 rejected claims. Budgets (`--turns`, `--hours`, `--cost`), error backoff and a pause after repeated failures keep it bounded. Goals persist in `~/.phoson/goals/`, are shared safely between windows, and are picked up again after a restart. Manage them with `/goal status|list|pause|resume|stop`; see `docs/cli/goals.md`. Reviewer feedback reaches the agent as untrusted text, so it can never count as the user's intent for the permission guardian. ([#343](https://github.com/phoson-lat/phoson-engine-minimal/pull/343))
+- **monitor**: new `cron` monitor kind for the agent (5-field expressions, optional IANA timezone, DST-aware, slots missed while the CLI was closed are skipped rather than replayed) and `/cron add|list|rm`. The agent can schedule one itself with `register_monitor(kind="cron")`. The monitors plugin stays opt-in (`PHOSON_ENABLE_MONITORS=1` or `enable_monitors = true` under `[defaults]`). ([#343](https://github.com/phoson-lat/phoson-engine-minimal/pull/343))
+- **llm**: model input modalities. `phoson_llm.capabilities` records what each model accepts, read from OpenRouter's `/models` catalog (cached, best effort); a model nobody described is treated as unknown and still receives everything. OpenRouter now sends videos as `video_url` parts, and media the model cannot read becomes a visible text note instead of a request the provider rejects (files are never gated: OpenRouter parses PDFs itself). `/attach` and clipboard paste warn per model instead of per provider, and the `/model` picker shows each model's extra modalities. ([#344](https://github.com/phoson-lat/phoson-engine-minimal/pull/344))
+- **agent**: tools can return any media with `MediaToolResult` (image, audio, video or document), appended after the turn's tool results behind an untrusted note: what a file contains is data, never the user's intent. The new `view_media` tool replaces `view_image` and shows images, audio, video and PDFs; it asks the active model live, so it says so instead of sending media the model cannot read, and it works the same inside sub-agents. It opens the file once, keeps a private copy under `~/.phoson/media` (pruned after 30 days) and refuses a file that turns out to be in a credential store the requested path did not name. `@file` mentions warn when the active model cannot read the file. ([#345](https://github.com/phoson-lat/phoson-engine-minimal/pull/345))
+
+### Changed
+
+- `view_image` is no longer a registered tool; `view_media` replaces it. Its name stays in the permission tables so old sessions keep loading, but a saved permission rule keyed by `view_image` does not apply to `view_media`. ([#345](https://github.com/phoson-lat/phoson-engine-minimal/pull/345))
+
 ## v0.70.0 (2026-12-17)
 
 OpenCode joins the providers, Gemini stops failing on MCP tool schemas, and usage is no longer lost when a provider sends it on the last content chunk.
