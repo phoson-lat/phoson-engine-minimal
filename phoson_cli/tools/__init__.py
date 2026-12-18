@@ -26,17 +26,21 @@ _BASE_TOOLS: list[AgentTool] = [
 ]
 
 
-def _has_skills() -> bool:
+def _has_skills(surface: str | None = None) -> bool:
     """Whether any skill is discoverable right now (never raises)."""
     from phoson_cli.skills import discover_skills
 
     try:
-        return bool(discover_skills())
+        return bool(discover_skills(surface=surface))
     except Exception:  # noqa: BLE001 - discovery must never break tool building
         return False
 
 
-def build_tools(include_skill: bool | None = None) -> list[AgentTool]:
+def build_tools(
+    include_skill: bool | None = None,
+    *,
+    surface: str | None = None,
+) -> list[AgentTool]:
     """Build the tool registry.
 
     Args:
@@ -47,6 +51,8 @@ def build_tools(include_skill: bool | None = None) -> list[AgentTool]:
             skills exist precisely to avoid that kind of always-on
             overhead, so the activation tool follows the same rule. The
             flag makes the behaviour explicit for tests and callers.
+        surface: Runtime surface (``"cli"`` or ``"desktop"``) used to filter
+            surface-scoped skills during auto-detection.
     """
     tools = list(_BASE_TOOLS)
     # Persistent memories are built-in runtime tools (not an optional plugin).
@@ -54,7 +60,7 @@ def build_tools(include_skill: bool | None = None) -> list[AgentTool]:
 
     tools.extend(memory_tools())
     if include_skill is None:
-        include_skill = _has_skills()
+        include_skill = _has_skills(surface=surface)
     if include_skill:
         # Right after bash: grouped with the "act on this repo" tools rather
         # than appended after the subagent pair.
@@ -62,9 +68,16 @@ def build_tools(include_skill: bool | None = None) -> list[AgentTool]:
     return tools
 
 
-def build_tools_dict(include_skill: bool | None = None) -> dict[str, AgentTool]:
+def build_tools_dict(
+    include_skill: bool | None = None,
+    *,
+    surface: str | None = None,
+) -> dict[str, AgentTool]:
     """Build tools as a dictionary for sub-agent lookup."""
-    return {tool.name: tool for tool in build_tools(include_skill=include_skill)}
+    return {
+        tool.name: tool
+        for tool in build_tools(include_skill=include_skill, surface=surface)
+    }
 
 
 __all__ = [

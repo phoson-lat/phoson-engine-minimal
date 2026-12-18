@@ -209,7 +209,7 @@ def test_unreadable_skill_is_skipped_not_raised(repo) -> None:
 def test_search_paths_only_lists_existing_directories(repo, tmp_path) -> None:
     _write_skill(repo / ".phoson/skills", "x")
     paths = skill_search_paths(cwd=repo, user_dir=tmp_path / "missing")
-    assert [label for _p, label in paths] == [".phoson/skills"]
+    assert [label for _p, label in paths] == [".phoson/skills", "builtin"]
 
 
 def test_discovery_reflects_a_skill_added_later(repo) -> None:
