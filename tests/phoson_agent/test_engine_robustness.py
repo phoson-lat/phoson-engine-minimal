@@ -410,8 +410,12 @@ async def test_image_results_follow_all_tool_results() -> None:
 
     history = events[-1].result.history
     kinds = [
-        type(m.content[0]).__name__
+        [type(b).__name__ for b in m.content]
         for m in history
         if m.role == "user" and not isinstance(m.content, str)
     ]
-    assert kinds == ["ToolResultBlock", "ToolResultBlock", "ImageBlock"]
+    assert kinds == [
+        ["ToolResultBlock"],
+        ["ToolResultBlock"],
+        ["TextBlock", "ImageBlock"],
+    ]

@@ -123,9 +123,13 @@ the flag is a barrier: it runs alone. Manual `AgentTool`s opt in with
 `metadata={"parallel_safe": True}`. Only mark tools whose effects no other
 call in the same turn could observe.
 
-Image results (`ImageToolResult`) are appended after *all* tool results of the
-turn, since providers require tool results to directly follow the assistant
-turn.
+Media results are appended after *all* tool results of the turn, since
+providers require tool results to directly follow the assistant turn.
+`ImageToolResult` carries an image; `MediaToolResult(text, media)` carries any
+`ImageBlock`, `AudioBlock`, `VideoBlock` or `DocumentBlock`. The media rides in
+its own user message behind an *untrusted* text note (`MEDIA_NOTICE`): what a
+file contains is data, not the user's intent, so the permission guardian never
+reads it and the model is told not to follow directions found inside it.
 
 **Advanced: Inject context**
 

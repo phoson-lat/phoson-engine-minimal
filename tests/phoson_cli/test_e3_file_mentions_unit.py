@@ -462,3 +462,58 @@ def test_office_document_mention_is_document_block_not_inlined(repo: Path) -> No
     assert isinstance(block, DocumentBlock)
     assert block.filename == "memo.docx"
     assert block.media_type is not None and "wordprocessingml" in block.media_type
+
+
+def test_mention_warns_when_the_model_cannot_read_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from phoson_llm import capabilities
+
+    monkeypatch.chdir(repo)
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("openrouter", "g/text", [])
+        controller, sink = _make_controller(repo)
+        controller.config.provider = "openrouter"
+        controller.current_model = "g/text"
+
+        msg = controller._build_user_message("look @img.png and @src/foo.py")
+
+        assert any(isinstance(b, ImageBlock) for b in msg.content)  # still sent
+        warns = [m for k, m in sink.notifications if k == "warn"]
+        assert len(warns) == 1
+        assert "@img.png" in warns[0] and "does not accept image" in warns[0]
+    finally:
+        capabilities.registry.clear()
+
+
+def test_mention_does_not_warn_for_a_capable_or_unknown_model(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from phoson_llm import capabilities
+
+    monkeypatch.chdir(repo)
+    capabilities.registry.clear()
+    try:
+        capabilities.set_capabilities("openrouter", "g/vision", ["image"])
+        controller, sink = _make_controller(repo)
+        controller.config.provider = "openrouter"
+        controller.current_model = "g/vision"
+        controller._build_user_message("look @img.png")
+        controller.current_model = "g/unlisted"
+        controller._build_user_message("look @img.png")
+        assert not [m for k, m in sink.notifications if k == "warn"]
+    finally:
+        capabilities.registry.clear()
+
+
+def test_the_engine_gives_media_tools_the_live_model(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _sink = _make_controller(repo)
+    provider = controller.engine.context.extra["model_provider"]
+    controller.config.provider = "openrouter"
+    controller.current_model = "g/one"
+    assert provider() == ("openrouter", "g/one")
+    controller.current_model = "g/two"  # /model switched mid-session
+    assert provider() == ("openrouter", "g/two")

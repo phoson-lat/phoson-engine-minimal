@@ -951,6 +951,7 @@ _TOOL_ICONS: Final[dict[str, str]] = {
     "grep": "🔍",
     "glob": "🗂",
     "view_image": "🖼",
+    "view_media": "🖼",
     "write_file": "✍",
     "patch_file": "🪄",
     "bash": "⌘",

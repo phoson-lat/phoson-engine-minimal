@@ -18,6 +18,7 @@ from phoson_agent.agent import AgentEngine
 from phoson_llm.schemas import (
     Message,
     LLMEvent,
+    TextBlock,
     TokenEvent,
     TokenUsage,
     UsageEvent,
@@ -220,8 +221,11 @@ async def test_tool_runner_appends_image_message_for_image_tool_result() -> None
     assert isinstance(history[0].content[0], ToolResultBlock)
     assert history[0].content[0].result == "Viewing shot.png"
     assert history[1].role == "user"
-    assert isinstance(history[1].content[0], ImageBlock)
-    assert history[1].content[0].source == "file://shot.png"
+    # the image rides behind an untrusted provenance note
+    assert isinstance(history[1].content[0], TextBlock)
+    assert history[1].content[0].untrusted
+    assert isinstance(history[1].content[1], ImageBlock)
+    assert history[1].content[1].source == "file://shot.png"
 
 
 @pytest.mark.asyncio

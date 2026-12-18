@@ -106,7 +106,8 @@ _TOOL_INTENTS: dict[str, frozenset[str]] = {
     "list_dir": frozenset({INTENT_FILESYSTEM_READ}),
     "grep": frozenset({INTENT_FILESYSTEM_READ}),
     "glob": frozenset({INTENT_FILESYSTEM_READ}),
-    "view_image": frozenset({INTENT_FILESYSTEM_READ}),
+    "view_image": frozenset({INTENT_FILESYSTEM_READ}),  # legacy name
+    "view_media": frozenset({INTENT_FILESYSTEM_READ}),
     "write_file": frozenset({INTENT_FILESYSTEM_WRITE}),
     "patch_file": frozenset({INTENT_FILESYSTEM_WRITE}),
     "web_fetch": frozenset({INTENT_NETWORK_OUTBOUND}),
@@ -782,6 +783,7 @@ _READ_PATH_TOOLS: dict[str, bool] = {
     "grep": True,
     "glob": True,
     "view_image": True,
+    "view_media": True,
 }
 
 #: Credential stores under the home directory a read should not touch
@@ -797,6 +799,20 @@ SENSITIVE_HOME_PATHS: tuple[str, ...] = (
     ".docker/config.json",
     ".kube/config",
 )
+
+
+def is_sensitive_path(path: Path, *, resolve: bool = True) -> bool:
+    """Whether ``path`` is inside a credential store.
+
+    The same classifier the permission gate uses for ``filesystem_read_sensitive``,
+    exposed so a tool can re-apply it to the file it *actually* opened.
+    ``resolve=False`` judges the path as written (symlinks not followed), which
+    tells "the path names a credential store" from "the path leads into one".
+    """
+    try:
+        return _is_sensitive(path.resolve() if resolve else path)
+    except (OSError, RuntimeError):
+        return False
 
 
 def _resolve_tool_path(raw: str, *, expand_user: bool) -> Path | None:
@@ -858,6 +874,7 @@ __all__ = [
     "INTENT_FILESYSTEM_READ_SENSITIVE",
     "INTENT_FILESYSTEM_WRITE_OUTSIDE_WORKSPACE",
     "SENSITIVE_HOME_PATHS",
+    "is_sensitive_path",
     "SAFE_DEFAULT_INTENT_LEVELS",
     "split_redirects",
     "SHELL_COMMAND_TOOLS",

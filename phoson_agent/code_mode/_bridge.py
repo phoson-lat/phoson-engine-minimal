@@ -22,6 +22,7 @@ from phoson_agent.models import (
     OUTPUT_SCHEMA_KEY,
     AgentTool,
     ImageToolResult,
+    MediaToolResult,
 )
 from phoson_agent.tool_discovery import _score, _tokens
 
@@ -115,7 +116,7 @@ def script_value(tool: AgentTool | None, raw: Any) -> Any:
     hook = tool.metadata.get(CODE_RESULT_KEY) if tool is not None else None
     if callable(hook):
         return hook(raw)
-    if isinstance(raw, ImageToolResult):
+    if isinstance(raw, (ImageToolResult, MediaToolResult)):
         return raw.text
     if isinstance(raw, dict):
         return raw

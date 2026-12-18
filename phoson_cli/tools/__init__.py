@@ -6,7 +6,7 @@ from .skill import skill
 from .search import glob, grep
 from .subagent import agent, agents
 from .web_fetch import web_fetch
-from .view_image import view_image
+from .view_media import view_media
 from .web_search import web_search
 
 #: Tools always present, in prompt/registry order.
@@ -15,7 +15,7 @@ _BASE_TOOLS: list[AgentTool] = [
     write_file,
     patch_file,
     list_dir,
-    view_image,
+    view_media,
     bash,
     grep,
     glob,
@@ -74,7 +74,7 @@ __all__ = [
     "write_file",
     "patch_file",
     "list_dir",
-    "view_image",
+    "view_media",
     "bash",
     "grep",
     "glob",

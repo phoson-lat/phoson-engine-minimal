@@ -20,7 +20,6 @@ from collections.abc import Callable, Iterator, Awaitable, AsyncIterator
 
 from phoson_llm.schemas import (
     Message,
-    ImageBlock,
     ToolCallEvent,
     ToolResultBlock,
 )
@@ -28,11 +27,14 @@ from phoson_agent.models import (
     RunStep,
     AgentTool,
     AgentEvent,
+    MediaBlock,
     ToolReturn,
     ImageToolResult,
+    MediaToolResult,
     AgentStepDoneEvent,
     AgentToolDoneEvent,
     AgentToolStartEvent,
+    media_message,
 )
 from phoson_agent.context import AgentContext
 from phoson_agent._internals import (
@@ -159,7 +161,7 @@ class ToolRunner:
           user turn).
         """
         progress = _Progress()
-        images: list[ImageBlock] = []
+        images: list[MediaBlock] = []
         try:
             for batch in self._batches(tool_calls):
                 async for event in self._execute_batch(
@@ -171,10 +173,11 @@ class ToolRunner:
             raise
         finally:
             for image in images:
-                # ToolResultBlock.result is a plain string — an image cannot
-                # live inside it, so it rides in its own user message, after
-                # the last tool result of the turn.
-                history.append(Message(role="user", content=[image]))
+                # ToolResultBlock.result is a plain string — media cannot
+                # live inside it, so it rides in its own user message (behind
+                # an untrusted provenance note), after the last tool result
+                # of the turn.
+                history.append(media_message(image))
 
     def _is_parallel_safe(self, call: ToolCallEvent) -> bool:
         # getattr: duck-typed tool objects (not AgentTool) are accepted
@@ -203,7 +206,7 @@ class ToolRunner:
         batch: list[ToolCallEvent],
         history: list[Message],
         steps: list[RunStep],
-        images: list[ImageBlock],
+        images: list[MediaBlock],
         progress: "_Progress",
     ) -> AsyncIterator[AgentEvent]:
         """Admit, run and commit one batch of tool calls (see :meth:`execute`)."""
@@ -333,7 +336,7 @@ class ToolRunner:
         run: "_Run",
         history: list[Message],
         steps: list[RunStep],
-        images: list[ImageBlock],
+        images: list[MediaBlock],
         progress: "_Progress",
     ) -> AsyncIterator[AgentEvent]:
         """Apply ``on_after_tool`` and record an executed call."""
@@ -445,7 +448,7 @@ class ToolRunner:
 
     async def _invoke_maybe_detached(
         self, call: ToolCallEvent, *, threaded: bool
-    ) -> tuple[str, str | None, bool, ImageBlock | None]:
+    ) -> tuple[str, str | None, bool, MediaBlock | None]:
         """Run the handler, letting the host send it to the background.
 
         Only for detachable tools when a detacher is installed (see
@@ -458,7 +461,7 @@ class ToolRunner:
 
         event = asyncio.Event()
 
-        async def _body() -> tuple[str, str | None, bool, ImageBlock | None]:
+        async def _body() -> tuple[str, str | None, bool, MediaBlock | None]:
             set_detach_event(event)
             return await self._invoke_handler(call, threaded=threaded)
 
@@ -485,7 +488,7 @@ class ToolRunner:
         call: ToolCallEvent,
         *,
         threaded: bool = False,
-    ) -> tuple[str, str | None, bool, ImageBlock | None]:
+    ) -> tuple[str, str | None, bool, MediaBlock | None]:
         """Invoke a tool handler.
 
         Returns ``(result_text, error_text, error_flag, image)``. Catches
@@ -503,6 +506,8 @@ class ToolRunner:
             tool_result = await self._call_handler(tool, call, threaded=threaded)
             if isinstance(tool_result, ImageToolResult):
                 return tool_result.text, None, False, tool_result.image
+            if isinstance(tool_result, MediaToolResult):
+                return tool_result.text, None, False, tool_result.media
             return to_result_text(tool_result), None, False, None
         except Exception as exc:
             error_text = str(exc)
@@ -520,10 +525,10 @@ class ToolRunner:
             tool_result = tool.handler(call.args, self._context)
         if asyncio.iscoroutine(tool_result):
             tool_result = await tool_result
-        if not isinstance(tool_result, (str, dict, ImageToolResult)):
+        if not isinstance(tool_result, (str, dict, ImageToolResult, MediaToolResult)):
             raise TypeError(
-                "Tool handler must return str, dict, ImageToolResult, or "
-                "awaitable of those types."
+                "Tool handler must return str, dict, ImageToolResult, "
+                "MediaToolResult, or awaitable of those types."
             )
         return tool_result
 
@@ -566,7 +571,7 @@ class ToolRunner:
             return NestedCallResult(
                 ok=False, text=str(exc) or type(exc).__name__, code="tool_error"
             )
-        if isinstance(raw, ImageToolResult):
+        if isinstance(raw, (ImageToolResult, MediaToolResult)):
             text = raw.text
         else:
             text = to_result_text(raw)
@@ -595,7 +600,7 @@ class ToolRunner:
 
 def _internal_error(
     call: ToolCallEvent, exc: Exception
-) -> tuple[str, str | None, bool, ImageBlock | None]:
+) -> tuple[str, str | None, bool, MediaBlock | None]:
     """Error result for an exception escaping a handler or middleware hook.
 
     The exception type name is included so the model (and the user) can tell
@@ -654,6 +659,6 @@ class _Run:
     result_text: str
     error_text: str | None
     error_flag: bool
-    image: ImageBlock | None
+    image: MediaBlock | None
     started: datetime.datetime
     ended: datetime.datetime

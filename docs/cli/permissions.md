@@ -183,7 +183,7 @@ they apply even with an empty `permissions.json`:
 | Intent | When | Default |
 |---|---|---|
 | `filesystem_write_outside_workspace` | `write_file` / `patch_file` target a path outside the current working directory (`../x`, `/etc/…`, `~/.bashrc` via an absolute path, a symlink that escapes the project) | `ask` |
-| `filesystem_read_sensitive` | `read_file`, `list_dir`, `grep`, `glob`, `view_image` read a credential store under `$HOME` (`.phoson`, `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.config/gh`, `.config/gcloud`, `.docker/config.json`, `.kube/config`) or a directory containing one (`grep -r token ~`) | `ask` |
+| `filesystem_read_sensitive` | `read_file`, `list_dir`, `grep`, `glob`, `view_media` read a credential store under `$HOME` (`.phoson`, `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.config/gh`, `.config/gcloud`, `.docker/config.json`, `.kube/config`) or a directory containing one (`grep -r token ~`) | `ask` |
 
 They exist so a prompt injection (e.g. instructions inside a fetched page)
 cannot silently overwrite shell startup files or read SSH keys. Work inside
