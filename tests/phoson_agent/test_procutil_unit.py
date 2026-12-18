@@ -486,16 +486,34 @@ def test_child_env_restores_the_original_library_path_when_frozen(
     assert os.environ["LD_LIBRARY_PATH"].startswith("/bundle")  # no mutation
 
 
-def test_child_env_drops_the_variable_when_the_user_had_none(monkeypatch) -> None:
+def test_child_env_without_a_saved_original_strips_only_bundle_entries(
+    monkeypatch,
+) -> None:
     from phoson_agent.procutil import child_env
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_internal")
+    monkeypatch.setattr(sys, "_MEIPASS", "/bundle", raising=False)
     monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    # bootloader-style: bundle only; macOS-style: the user's own path, with a
+    # hook-added bundle entry in the middle; and a lookalike that is not inside
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_internal")
+    monkeypatch.setenv("DYLD_LIBRARY_PATH", "/opt/mine:/bundle/lib:/usr/local/lib")
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/bundle-other/lib")
+
+    env = child_env()
+    assert env is not None
+    assert "LD_LIBRARY_PATH" not in env  # nothing of the user's was there
+    assert env["DYLD_LIBRARY_PATH"] == "/opt/mine:/usr/local/lib"
+    assert env["DYLD_FALLBACK_LIBRARY_PATH"] == "/bundle-other/lib"
+
+
+def test_child_env_treats_an_empty_original_as_unset(monkeypatch) -> None:
+    from phoson_agent.procutil import child_env
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", "/bundle", raising=False)
     monkeypatch.setenv("DYLD_LIBRARY_PATH", "/bundle/_internal")
     monkeypatch.setenv("DYLD_LIBRARY_PATH_ORIG", "")
 
     env = child_env()
-    assert env is not None
-    assert "LD_LIBRARY_PATH" not in env
-    assert "DYLD_LIBRARY_PATH" not in env  # an empty ORIG means "was unset"
+    assert env is not None and "DYLD_LIBRARY_PATH" not in env

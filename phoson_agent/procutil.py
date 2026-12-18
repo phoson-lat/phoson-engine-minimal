@@ -295,19 +295,39 @@ def child_env(env: dict[str, str] | None = None) -> dict[str, str] | None:
     copies of system libraries (``libncursesw``, ``libstdc++``, ``libssl``…)
     instead of their own, which prints warnings or breaks tools such as
     ``ffmpeg`` or ``git``. For a frozen process this restores the original
-    values (or drops the variable when there was none); otherwise it returns
+    values; without a saved original (macOS) it strips only the entries that
+    point into the bundle and keeps the user's own. Otherwise it returns
     ``None`` and nothing changes.
     """
     if not getattr(sys, "frozen", False):
         return None
+    bundle = os.path.normpath(getattr(sys, "_MEIPASS", "") or "")
     out = dict(os.environ if env is None else env)
     for name in _LIBRARY_PATH_VARS:
         original = out.pop(f"{name}_ORIG", None)
         if original:
             out[name] = original
-        else:
-            out.pop(name, None)
+        elif name in out:
+            # No saved original (macOS never sets one): keep whatever the user
+            # had and remove only the entries that point into the bundle.
+            kept = [
+                part
+                for part in out[name].split(os.pathsep)
+                if part and not _inside(part, bundle)
+            ]
+            if kept:
+                out[name] = os.pathsep.join(kept)
+            else:
+                del out[name]
     return out
+
+
+def _inside(path: str, bundle: str) -> bool:
+    """Whether ``path`` is the bundle directory or below it."""
+    if not bundle or bundle == ".":
+        return False
+    path = os.path.normpath(path)
+    return path == bundle or path.startswith(bundle + os.sep)
 
 
 class SessionKwargs(TypedDict, total=False):
