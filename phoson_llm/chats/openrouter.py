@@ -46,7 +46,11 @@ from phoson_llm.schemas import (
     ToolDefinition,
 )
 from phoson_llm.chats.base import BaseLLMChat
-from phoson_llm.capabilities import lookup, refresh_openrouter_capabilities
+from phoson_llm.capabilities import (
+    lookup,
+    has_media,
+    refresh_openrouter_capabilities,
+)
 from phoson_llm.chats._lazy_client import LazySDKClient
 from phoson_llm.chats._openai_compatible import stream_chat_completions
 
@@ -60,23 +64,6 @@ DEFAULT_APP_CATEGORIES = "cli-agent"
 #: Top-level request field that turns on OpenRouter's automatic prompt
 #: caching (Anthropic routes; no-op elsewhere).
 _EPHEMERAL_CACHE_CONTROL = {"type": "ephemeral"}
-
-
-def _has_media(messages: list[Message]) -> bool:
-    """Whether any message carries a non-text block worth gating."""
-    from phoson_llm.schemas import (
-        TextBlock,
-        ToolUseBlock,
-        ToolResultBlock,
-    )
-
-    plain = (TextBlock, ToolUseBlock, ToolResultBlock)
-    return any(
-        not isinstance(b, plain)
-        for m in messages
-        if not isinstance(m.content, str)
-        for b in m.content
-    )
 
 
 class OpenRouterChat(LazySDKClient, BaseLLMChat):
@@ -159,7 +146,7 @@ class OpenRouterChat(LazySDKClient, BaseLLMChat):
 
         # Which blocks this model can read comes from OpenRouter's catalog
         # (cached, best effort). Unknown model → send everything, as before.
-        if _has_media(messages):
+        if has_media(messages):
             await refresh_openrouter_capabilities()
         caps = lookup("openrouter", config.model)
 

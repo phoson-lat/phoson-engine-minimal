@@ -240,6 +240,24 @@ def user_modalities(data: dict[str, Any]) -> dict[str, list[str]]:
     return out
 
 
+def apply_modality_declarations(
+    provider: str, data: dict[str, Any] | None = None
+) -> None:
+    """Register the ``modalities`` the user declared for ``provider``'s models.
+
+    Replaces earlier declarations for that provider, so a line removed from
+    ``models.json`` stops applying. Shared by the interactive session and
+    one-shot runs (and so by the sub-agents built from either); never raises.
+    """
+    from phoson_llm.capabilities import declare_capabilities
+
+    try:
+        declared = user_modalities(load_models_file() if data is None else data)
+    except Exception:  # noqa: BLE001 - a bad file must not break a run or a switch
+        return
+    declare_capabilities(provider, declared)
+
+
 def user_context_window(data: dict[str, Any], model: str) -> int | None:
     """Context window override for ``model`` (bare id), if the user set one."""
     entry = user_model_overrides(data).get(model)

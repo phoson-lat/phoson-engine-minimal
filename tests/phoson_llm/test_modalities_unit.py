@@ -279,9 +279,13 @@ def test_accepts_modality_follows_the_registry_for_every_provider() -> None:
 # ─── gate_messages: what a model that lost a modality is sent ────────────────
 
 
-def _conversation():
+def _conversation(tmp_path=None):
     from phoson_llm.schemas import Message
 
+    notes = "file:///x/notes.txt"
+    if tmp_path is not None:
+        (tmp_path / "notes.txt").write_text("hello from the file")
+        notes = f"file://{tmp_path / 'notes.txt'}"
     return [
         Message(role="user", content="intro"),
         Message(
@@ -295,30 +299,35 @@ def _conversation():
         Message(
             role="user",
             content=[
-                DocumentBlock(source="file:///x/notes.txt", media_type="text/plain"),
+                DocumentBlock(source=notes, media_type="text/plain"),
                 DocumentBlock(source="file:///x/r.pdf", media_type="application/pdf"),
             ],
         ),
     ]
 
 
-def test_gate_replaces_unreadable_media_without_touching_the_history() -> None:
+def test_gate_replaces_unreadable_media_without_touching_the_history(
+    tmp_path,
+) -> None:
     from phoson_llm.capabilities import gate_messages
 
     set_capabilities("ollama", "q/text", [])
-    history = _conversation()
+    history = _conversation(tmp_path)
     gated, omitted = gate_messages(history, "ollama", "q/text")
 
+    # the readable text file is *not* lost: its text travels in the request
     assert omitted == {"image": 1, "audio": 1, "file": 1}
     notes = [b.text for b in gated[1].content if isinstance(b, TextBlock)]
     assert "what is this?" in notes
     assert any("image (shot.png) from earlier" in n for n in notes)
     assert not any("token" in n or "AAAA" in n for n in notes)  # no leaks
-    # the text document is inlined by adapters, so it is not touched
-    assert isinstance(gated[2].content[0], DocumentBlock)
+    assert all(isinstance(b, TextBlock) for b in gated[2].content)
+    assert "[File: notes.txt]" in gated[2].content[0].text
+    assert "hello from the file" in gated[2].content[0].text
     assert gated[2].content[1].text.startswith("[file (r.pdf)")
     # the originals are intact, and untouched messages are the same objects
     assert isinstance(history[1].content[1], ImageBlock)
+    assert isinstance(history[2].content[0], DocumentBlock)
     assert gated[0] is history[0]
 
 
@@ -423,3 +432,83 @@ async def test_a_failing_provider_callable_never_blocks_the_request() -> None:
     ):
         pass
     assert got[0] is history
+
+
+# ─── review fixes: declarations, stale catalog, documents ────────────────────
+
+
+def test_a_removed_declaration_stops_applying_and_other_layers_survive() -> None:
+    from phoson_llm.capabilities import declare_capabilities
+
+    capabilities.registry.update(
+        "ollama", {"q/cat": ModelCapabilities(frozenset({"text", "image"}))}
+    )
+    set_capabilities("ollama", "q/pin", ["audio"])
+    declare_capabilities("ollama", {"q/text": [], "q/cat": []})
+    assert lookup("ollama", "q/cat").input == {"text"}  # declaration beats catalog
+
+    declare_capabilities("ollama", {"q/text": []})  # q/cat's line was deleted
+    assert lookup("ollama", "q/cat").input == {"text", "image"}  # catalog is back
+    assert lookup("ollama", "q/pin").input == {"text", "audio"}  # others' pins kept
+    declare_capabilities("ollama", {})
+    assert lookup("ollama", "q/text") is None
+
+
+def test_text_documents_a_model_rejects_become_request_only_text(tmp_path) -> None:
+    from phoson_llm.capabilities import gate_messages
+
+    local = tmp_path / "a.md"
+    local.write_text("# title")
+    history = [
+        Message(
+            role="user",
+            content=[
+                DocumentBlock(source=f"file://{local}", media_type="text/markdown"),
+                DocumentBlock(source="https://x.test/b.txt", media_type="text/plain"),
+            ],
+        )
+    ]
+    set_capabilities("bedrock", "b/text", [])
+    gated, omitted = gate_messages(history, "bedrock", "b/text")
+    local_text, remote = gated[0].content
+    assert "# title" in local_text.text
+    assert "omitted" in remote.text  # a remote file cannot be inlined
+    assert omitted == {"file": 1}
+    assert isinstance(history[0].content[0], DocumentBlock)  # history untouched
+    # a model that reads files keeps the native block
+    set_capabilities("bedrock", "b/files", ["file"])
+    assert gate_messages(history, "bedrock", "b/files")[0] is history
+
+
+@pytest.mark.asyncio
+async def test_openrouter_refreshes_its_catalog_before_the_gate_removes_media(
+    monkeypatch,
+) -> None:
+    from phoson_llm import capabilities as caps_module
+    from phoson_agent import middleware as module
+    from phoson_llm.schemas import ModelConfig
+
+    calls: list[str] = []
+
+    async def fake_refresh(*_a, **_k) -> None:
+        calls.append("refresh")
+
+    monkeypatch.setattr(caps_module, "refresh_openrouter_capabilities", fake_refresh)
+
+    async def nxt(messages, config):
+        return
+        yield  # pragma: no cover
+
+    async def drive(provider: str, messages) -> None:
+        gate = module.ModalityGateMiddleware(lambda: provider)
+        config = ModelConfig(model="m", max_tokens=1)
+        async for _ in gate.wrap_llm_call(nxt, messages, config):
+            pass
+
+    with_media = _conversation()
+    plain = [Message(role="user", content="hi")]
+    await drive("openrouter", with_media)
+    assert calls == ["refresh"]
+    await drive("openrouter", plain)  # no media: nothing to correct
+    await drive("ollama", with_media)  # only OpenRouter has a catalog
+    assert calls == ["refresh"]

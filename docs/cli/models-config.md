@@ -28,7 +28,12 @@ say it yourself in `models.json`:
 
 `modalities` lists what the model reads beyond text: `image`, `audio`,
 `video`, `file`. Without an entry (and without a catalog) a model is
-*unknown* and receives everything, as before.
+*unknown* and receives everything, as before. Declarations are re-read on every
+`/model` switch (a line you delete stops applying) and also apply to
+non-interactive runs (`-p`) and to sub-agents. A declaration wins over what
+OpenRouter's catalog says. A readable text file that a model rejects as a file
+travels as plain text instead of being dropped; remote or binary files become
+a note.
 
 When a model is known not to read something, `/attach`, `@file` mentions and
 `view_media` say so, and anything unreadable that is already in the

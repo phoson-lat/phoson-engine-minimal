@@ -52,11 +52,7 @@ from phoson_agent.sessions import (
     orphan_recovery,
 )
 from phoson_agent.middleware import is_env_context
-from phoson_llm.capabilities import (
-    gate_messages,
-    describe_omitted,
-    set_capabilities,
-)
+from phoson_llm.capabilities import gate_messages, describe_omitted
 from phoson_agent.plugins.offload import RetentionPolicy
 from phoson_agent.plugins.summarizer import safe_cut_index
 
@@ -75,10 +71,10 @@ from .theme import (
 )
 from .config import COMPACT_MODES, PhosonConfig, build_chat, save_config
 from .models import (
-    user_modalities,
     load_models_file,
     provider_settings,
     normalize_provider,
+    apply_modality_declarations,
 )
 from .runtime import build_engine_runtime
 from ._session import SessionState, SessionMetrics
@@ -2576,18 +2572,18 @@ class SessionController:
             return LoadOutcome(ok=False, message=message)
 
     def _sync_modality_pins(self) -> None:
-        """Pin the ``modalities`` the user declared in ``models.json``.
+        """Apply the ``modalities`` the user declared in ``models.json``.
 
         The registry only knows what OpenRouter's catalog says; this is how a
         user tells it what a local or self-hosted model accepts (a text-only
-        Ollama model, a vision-capable vLLM one).
+        Ollama model, a vision-capable vLLM one). Re-applied on every switch, so
+        a declaration removed from the file stops applying.
         """
         try:
-            declared = user_modalities(load_models_file())
+            data = load_models_file()
         except Exception:  # noqa: BLE001 - a bad file must not break a switch
             return
-        for model, modalities in declared.items():
-            set_capabilities(self.config.provider, model, modalities)
+        apply_modality_declarations(self.config.provider, data)
 
     def _warn_unreadable_media(self) -> None:
         """Tell the user what the new model cannot read in this conversation."""
@@ -2653,11 +2649,17 @@ class SessionController:
         rebuild happens) for a same-model call, and callers that *do* need a
         rebuild (``/mcp`` toggles, setup wizard) simply omit it.
         """
+        # What the runtime reads *now*: set_provider has already moved
+        # ``config.provider`` by the time it calls here, and two providers can
+        # serve the same model id, so compare the pair, not the model alone.
+        previous = (
+            getattr(self, "_engine_provider", None),
+            getattr(self, "_engine_model", None),
+        )
         if provider is not None and normalize_provider(provider) != normalize_provider(
             self.config.provider
         ):
             self.config.provider = provider
-        previous_model = self.current_model
         self._sync_modality_pins()
         self.current_model = model
         self.config.model = model
@@ -2676,7 +2678,7 @@ class SessionController:
         else:
             self._rebuild_engine()
         await self._refresh_context_window()
-        if model != previous_model:
+        if (self.config.provider, model) != previous:
             self._warn_unreadable_media()
 
     def _apply_model_to_runtime(self, *, rebuild_chat: bool) -> None:

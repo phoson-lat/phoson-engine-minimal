@@ -99,6 +99,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         self._known: dict[tuple[str, str], ModelCapabilities] = {}
         self._pinned: dict[tuple[str, str], ModelCapabilities] = {}
+        self._declared: dict[tuple[str, str], ModelCapabilities] = {}
 
     def update(self, provider: str, models: dict[str, ModelCapabilities]) -> None:
         """Replace what a provider's catalog says (pinned entries survive)."""
@@ -108,13 +109,24 @@ class CapabilityRegistry:
     def pin(self, provider: str, model: str, caps: ModelCapabilities) -> None:
         self._pinned[(provider, model)] = caps
 
+    def declare(self, provider: str, models: dict[str, ModelCapabilities]) -> None:
+        """Replace what the user's configuration declares for a provider.
+
+        A separate layer from :meth:`pin`: re-declaring drops entries the
+        user has since removed from the file, without touching pins set by
+        other callers or what the catalog says.
+        """
+        self._declared = {k: v for k, v in self._declared.items() if k[0] != provider}
+        self._declared.update({(provider, m): c for m, c in models.items()})
+
     def get(self, provider: str, model: str) -> ModelCapabilities | None:
         key = (provider, model)
-        return self._pinned.get(key) or self._known.get(key)
+        return self._pinned.get(key) or self._declared.get(key) or self._known.get(key)
 
     def clear(self) -> None:
         self._known.clear()
         self._pinned.clear()
+        self._declared.clear()
 
 
 registry = CapabilityRegistry()
@@ -123,6 +135,30 @@ registry = CapabilityRegistry()
 def lookup(provider: str, model: str) -> ModelCapabilities | None:
     """What ``model`` accepts on ``provider``; ``None`` when unknown."""
     return registry.get(provider, model)
+
+
+def declare_capabilities(provider: str, models: dict[str, list[str]]) -> None:
+    """Set what the user's configuration says each model of ``provider`` reads.
+
+    Replaces the previous declarations for that provider, so a model whose
+    entry was removed from the file stops being pinned.
+    """
+    registry.declare(
+        provider, {m: ModelCapabilities(_normalise(v)) for m, v in models.items()}
+    )
+
+
+def has_media(messages: list) -> bool:
+    """Whether any message carries a block that is not plain text or a tool call."""
+    from phoson_llm.schemas import TextBlock, ToolUseBlock, ToolResultBlock
+
+    plain = (TextBlock, ToolUseBlock, ToolResultBlock)
+    return any(
+        not isinstance(b, plain)
+        for m in messages
+        if not isinstance(m.content, str)
+        for b in m.content
+    )
 
 
 def accepts_modality(provider: str, model: str, modality: str) -> bool | None:
@@ -160,7 +196,6 @@ def omission_note(kind: str, source: str = "") -> str:
 
 
 def _kind_of(block: object) -> str | None:
-    from phoson_llm.utils import is_text_media_type, document_media_type
     from phoson_llm.schemas import AudioBlock, ImageBlock, VideoBlock, DocumentBlock
 
     if isinstance(block, ImageBlock):
@@ -170,9 +205,31 @@ def _kind_of(block: object) -> str | None:
     if isinstance(block, VideoBlock):
         return "video"
     if isinstance(block, DocumentBlock):
-        # Text-like documents are inlined as text by every adapter.
-        return None if is_text_media_type(document_media_type(block)) else "file"
+        return "file"
     return None
+
+
+def _readable_text(block: object) -> str | None:
+    """A local text document as request-only text, or ``None`` if it cannot be.
+
+    Adapters send some text documents as native file parts (Bedrock, remote
+    URLs on OpenAI-compatible backends), so a model that rejects files must get
+    the text itself, not a file part. Remote and binary documents stay
+    ``None`` and become omission notes.
+    """
+    from phoson_llm.utils import (
+        document_as_text,
+        is_text_media_type,
+        document_media_type,
+    )
+
+    source = str(getattr(block, "source", ""))
+    if source.startswith(("http://", "https://")):
+        return None
+    if not is_text_media_type(document_media_type(block)):
+        return None
+    text = document_as_text(block)
+    return None if text.startswith("[document attached") else text
 
 
 def gate_messages(messages: list, provider: str, model: str) -> tuple[list, dict]:
@@ -199,14 +256,17 @@ def gate_messages(messages: list, provider: str, model: str) -> tuple[list, dict
         changed = False
         for block in content:
             kind = _kind_of(block)
-            if kind is not None and accepts_modality(provider, model, kind) is False:
-                blocks.append(
-                    TextBlock(omission_note(kind, getattr(block, "source", "")))
-                )
-                omitted[kind] = omitted.get(kind, 0) + 1
-                changed = True
-            else:
+            if kind is None or accepts_modality(provider, model, kind) is not False:
                 blocks.append(block)
+                continue
+            changed = True
+            inline = _readable_text(block) if kind == "file" else None
+            if inline is not None:
+                # Nothing is lost: the file's text travels in the request.
+                blocks.append(TextBlock(inline))
+                continue
+            blocks.append(TextBlock(omission_note(kind, getattr(block, "source", ""))))
+            omitted[kind] = omitted.get(kind, 0) + 1
         out.append(replace(message, content=blocks) if changed else message)
     return (out if omitted else messages), omitted
 

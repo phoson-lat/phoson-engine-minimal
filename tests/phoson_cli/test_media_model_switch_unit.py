@@ -1,7 +1,7 @@
 """Switching models in a conversation that already holds media."""
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -37,8 +37,10 @@ def _clean_registry():
 def _controller(tmp_path: Path, provider: str = "ollama", model: str = "q/vision"):
     sink = _Sink()
     config = PhosonConfig(provider=provider, model=model, sessions_dir=tmp_path)
+    chat = MagicMock()
+    chat.aclose = AsyncMock()  # a provider switch closes the previous client
     with (
-        patch("phoson_cli.controller.build_chat", return_value=MagicMock()),
+        patch("phoson_cli.controller.build_chat", return_value=chat),
         patch("phoson_cli.controller.load_models_file", return_value={}),
     ):
         return SessionController(config, sink), sink  # type: ignore[arg-type]
@@ -116,3 +118,78 @@ def test_user_modalities_reads_only_valid_lists() -> None:
     }
     assert user_modalities(data) == {"a": ["image", "audio"], "b": []}
     assert user_modalities({"models": 3}) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_provider_change_with_the_same_model_id_still_warns(tmp_path) -> None:
+    controller, sink = _controller(tmp_path, provider="ollama", model="shared/id")
+    _with_media(controller)
+    set_capabilities("ollama", "shared/id", ["image", "audio"])
+    set_capabilities("vllm", "shared/id", [])  # same id, no vision on this one
+
+    await controller.set_model("shared/id", provider="vllm", reuse_engine=True)
+
+    warns = [m for k, m in sink.notifications if k == "warn"]
+    assert len(warns) == 1 and "cannot read 1 image, 1 audio" in warns[0]
+
+
+@pytest.mark.asyncio
+async def test_set_provider_covers_the_same_case(tmp_path) -> None:
+    controller, sink = _controller(tmp_path, provider="ollama", model="shared/id")
+    _with_media(controller)
+    set_capabilities("vllm", "shared/id", [])
+
+    await controller.set_provider("vllm")  # moves config.provider, then set_model
+
+    assert [m for k, m in sink.notifications if k == "warn"]
+
+
+@pytest.mark.asyncio
+async def test_no_warning_when_nothing_actually_changed(tmp_path) -> None:
+    controller, sink = _controller(tmp_path, provider="ollama", model="q/text")
+    _with_media(controller)
+    set_capabilities("ollama", "q/text", [])
+    await controller.set_model("q/text", reuse_engine=True)  # same pair
+    assert not [m for k, m in sink.notifications if k == "warn"]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_declaration_takes_effect_on_the_next_switch(tmp_path) -> None:
+    controller, sink = _controller(tmp_path)
+    _with_media(controller)
+    declared = {"models": {"q/text": {"modalities": []}}}
+    with patch("phoson_cli.controller.load_models_file", return_value=declared):
+        await controller.set_model("q/text", reuse_engine=True)
+    assert registry.get("ollama", "q/text") is not None
+
+    with patch("phoson_cli.controller.load_models_file", return_value={}):
+        await controller.set_model("q/other", reuse_engine=True)
+        await controller.set_model("q/text", reuse_engine=True)
+    assert registry.get("ollama", "q/text") is None  # the old pin is gone
+
+
+def test_the_shared_runtime_applies_models_json_declarations(tmp_path) -> None:
+    """One-shot runs (and their sub-agents) never build a controller."""
+    from unittest.mock import patch as _patch
+
+    from phoson_cli.runtime import build_engine_runtime
+    from phoson_cli.session_utils import build_offload, build_summarizer
+    from phoson_cli.permissions_store import build_permission_middleware
+
+    class _Chat:
+        async def aclose(self) -> None: ...
+
+    config = PhosonConfig(provider="ollama", model="q/text", sessions_dir=tmp_path)
+    declared = {"models": {"q/text": {"modalities": []}}}
+    with _patch("phoson_cli.models.load_models_file", return_value=declared):
+        build_engine_runtime(
+            config,
+            chat=_Chat(),  # type: ignore[arg-type]
+            plugins=[],
+            offload=build_offload(config),
+            summarizer=build_summarizer(config),
+            permission=build_permission_middleware(on_ask=None),
+            main_model="q/text",
+            subagent_model="q/text",
+        )
+    assert registry.get("ollama", "q/text").input == {"text"}

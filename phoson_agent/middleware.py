@@ -95,10 +95,20 @@ class ModalityGateMiddleware(AgentMiddleware):
         messages: list[Message],
         config: ModelConfig,
     ) -> AsyncIterator[LLMEvent]:
-        from phoson_llm.capabilities import gate_messages
+        from phoson_llm.capabilities import (
+            has_media,
+            gate_messages,
+            refresh_openrouter_capabilities,
+        )
 
         try:
-            gated, _ = gate_messages(messages, self._provider(), config.model)
+            provider = self._provider()
+            if provider == "openrouter" and has_media(messages):
+                # The adapter refreshes the catalog only when media is left in
+                # the request, which this gate may have just removed: a stale
+                # entry would then never be corrected. Cached, best effort.
+                await refresh_openrouter_capabilities()
+            gated, _ = gate_messages(messages, provider, config.model)
         except Exception:  # noqa: BLE001 - the gate must never block a request
             gated = messages
         async for event in call_next(gated, config):

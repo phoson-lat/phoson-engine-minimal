@@ -33,6 +33,7 @@ from phoson_agent.plugins.summarizer import SummarizationMiddleware
 
 from .tools import build_tools, build_tools_dict
 from .config import PhosonConfig
+from .models import apply_modality_declarations
 from .session_utils import build_middlewares, engine_visible_tools
 from .permissions_store import apply_tool_hints
 
@@ -114,6 +115,9 @@ def build_engine_runtime(
     """
     tools = build_tools()
     tools_dict = build_tools_dict()
+    # What the user declared a model reads (``models.json``) must also reach
+    # one-shot runs and the sub-agents built from this chain.
+    apply_modality_declarations(config.provider)
 
     if summarizer is not None:
         summarizer.chat = chat
