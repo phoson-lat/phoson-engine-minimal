@@ -1364,13 +1364,21 @@ class Bridge:
     async def _goals_of(self, params: dict[str, Any]) -> tuple[Any, Any, str, str]:
         repl = await self.sessions.get(params["sessionId"])
         tree = repl.tree
-        return repl.goals, str(tree.session_id), str(tree.cwd or ""), str(params["sessionId"])
+        return (
+            repl.goals,
+            str(tree.session_id),
+            str(tree.cwd or ""),
+            str(params["sessionId"]),
+        )
 
     async def _goal_list(self, params: dict[str, Any]) -> dict[str, Any]:
         goals, _session, cwd, key = await self._goals_of(params)
         # The ones in the session's workspace, like `/goal list` (they persist
         # across windows and sessions; the scope is the cwd, not the session).
-        return {"sessionId": key, "goals": [self._goal_view(g) for g in goals.goals(cwd)]}
+        return {
+            "sessionId": key,
+            "goals": [self._goal_view(g) for g in goals.goals(cwd)],
+        }
 
     def _goal_changed(self, key: str) -> None:
         self._emit("goals.changed", {"sessionId": key}, life=False)
@@ -1395,7 +1403,9 @@ class Bridge:
         self._goal_changed(key)
         return {"goal": self._goal_view(goal)}
 
-    def _pick_goal(self, goals: Any, session_id: str, cwd: str, params: dict[str, Any]) -> Any:
+    def _pick_goal(
+        self, goals: Any, session_id: str, cwd: str, params: dict[str, Any]
+    ) -> Any:
         """The goal requested by id, or without an id the session's active one
         (same pick as `/goal`)."""
         wanted = str(params.get("goalId") or "").strip()

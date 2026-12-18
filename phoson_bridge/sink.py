@@ -47,16 +47,15 @@ def _turn_speed(result: Any) -> dict[str, Any]:
     produced the final answer is ambiguous.
     """
     steps = [
-        s for s in (getattr(result, "steps", None) or [])
+        s
+        for s in (getattr(result, "steps", None) or [])
         if getattr(s, "kind", None) == "llm"
     ]
     timed = [s for s in steps if (getattr(s, "duration_ms", 0) or 0) > 0]
     if not timed:
         return {"tokensPerSecond": None, "estimated": False}
     ms = sum(int(getattr(s, "duration_ms", 0) or 0) for s in timed)
-    outputs = [
-        int(getattr(getattr(s, "usage", None), "output", 0) or 0) for s in timed
-    ]
+    outputs = [int(getattr(getattr(s, "usage", None), "output", 0) or 0) for s in timed]
     if all(out > 0 for out in outputs):
         return {"tokensPerSecond": sum(outputs) / (ms / 1000), "estimated": False}
     text = getattr(result, "final_content", "") or ""

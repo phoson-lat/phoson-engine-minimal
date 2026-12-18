@@ -10,10 +10,8 @@ Same math as the CLI's done line: output tokens over the time of the LLM steps
 5. Tool steps do not count, and a turn without LLM steps publishes no figure.
 """
 
-from __future__ import annotations
-
-from dataclasses import dataclass
 from types import SimpleNamespace
+from dataclasses import dataclass
 
 from phoson_bridge.sink import _turn_speed
 
@@ -55,7 +53,8 @@ def test_single_step_estimate_is_marked() -> None:
 def test_multi_step_without_usage_is_not_estimated() -> None:
     speed = _turn_speed(
         _result(
-            [_Step("llm", 1000, None), _Step("llm", 1000, None)], final_content="x" * 400
+            [_Step("llm", 1000, None), _Step("llm", 1000, None)],
+            final_content="x" * 400,
         )
     )
     assert speed["tokensPerSecond"] is None
