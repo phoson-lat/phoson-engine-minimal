@@ -604,6 +604,10 @@ class Bridge:
         # first time someone needs it (`SessionManager.get`), so that the sidecar
         # starts reading stdin without paying for the engine startup.
         self._default_session = self.sessions.create()
+        # Generation speed (tok/s) of the last closed turn per session: the sink
+        # publishes it (`session.turn.metrics`) and `_metrics` attaches it to the
+        # metrics block the UI already consumes.
+        self._last_turn_speed: dict[str, dict[str, Any]] = {}
         # …and it is warmed up right away, in the background: that way `initialize`
         # does not pay those seconds if it arrives once the engine is already built.
         self._warm_task: asyncio.Task[Any] = asyncio.create_task(self._warm_default())
@@ -624,6 +628,11 @@ class Bridge:
             "session.delete": self._session_delete,
             "turn.run": self._turn_run,
             "turn.cancel": self._turn_cancel,
+            "goal.list": self._goal_list,
+            "goal.start": self._goal_start,
+            "goal.pause": self._goal_pause,
+            "goal.resume": self._goal_resume,
+            "goal.stop": self._goal_stop,
             "shell.run": self._shell_run,
             "session.undo": self._session_undo,
             "session.rewind": self._session_rewind,
@@ -645,6 +654,7 @@ class Bridge:
             "fs.setCwd": self._fs_set_cwd,
             "fs.read": self._fs_read,
             "fs.readImage": self._fs_read_image,
+            "fs.readMedia": self._fs_read_media,
             "upload.file": self._upload_file,
             "fs.write": self._fs_write,
             "mcp.get": self._mcp_get,
@@ -681,6 +691,14 @@ class Bridge:
         itself (e.g. `session.turn.started`): they do not prove the engine is alive
         and must not silence the watchdog."""
         session_id = str(params.get("sessionId") or "")
+        if method == "session.turn.metrics":
+            # The turn speed does not travel as a notification: it is stored and
+            # attached to the `session.metrics` the UI receives when the turn ends.
+            self._last_turn_speed[session_id] = {
+                "tokensPerSecond": params.get("tokensPerSecond"),
+                "estimated": bool(params.get("estimated")),
+            }
+            return
         # Token coalescing: the event is accumulated and flushed when the
         # `_TOKEN_BATCH_SECONDS` window expires. Any other notification from the
         # SAME session flushes the buffer first: tokens must reach the UI before
@@ -952,6 +970,9 @@ class Bridge:
         repl = await self.sessions.get(session_key)
         metrics = repl.session_metrics
         tokens = metrics.total_input_tokens + metrics.total_output_tokens
+        # Speed of the last turn (tok/s); `None` when the provider reported no
+        # usage and it cannot be estimated, or when no turn has closed yet.
+        speed = self._last_turn_speed.get(session_key) or {}
         return {
             # The frontend routes notifications by `sessionId`: without it, the
             # metrics are discarded (and the selected model is not updated).
@@ -967,6 +988,8 @@ class Bridge:
             "model": repl.current_model,
             "provider": repl.config.provider,
             "isRunning": repl.is_running,
+            "tokensPerSecond": speed.get("tokensPerSecond"),
+            "tokensPerSecondEstimated": bool(speed.get("estimated")),
         }
 
     # ── RPC methods ───────────────────────────────────────────────────────
@@ -1279,6 +1302,8 @@ class Bridge:
                 "finalContent": outcome.final_content,
             },
         )
+        # A goal advances with every turn (its own or a wake): the UI refreshes.
+        self._goal_changed(str(params["sessionId"]))
         return {
             "status": outcome.status,
             "errorCode": outcome.error_code,
@@ -1287,6 +1312,7 @@ class Bridge:
 
     def _after_wake_turn(self, session_id: str) -> None:
         """Metrics after an autonomous turn (same as after `turn.run`)."""
+        self._goal_changed(session_id)
 
         async def _emit_metrics() -> None:
             try:
@@ -1295,6 +1321,113 @@ class Bridge:
                 log.debug("métricas tras wake fallaron", exc_info=True)
 
         asyncio.create_task(_emit_metrics())
+
+    # ── Goals (the CLI's `/goal`; engine ≥ 0.71) ───────────────────────────
+    #
+    # The controller's `GoalManager` is the one the CLI uses: creating a goal
+    # starts the wake loop (through `on_change`), which keeps working on its own
+    # while the session is alive. Every mutation and every end of turn emits
+    # `goals.changed` so the UI refreshes the list.
+
+    @staticmethod
+    def _goal_view(goal: Any) -> dict[str, Any]:
+        """Serializable summary of a goal (what the UI needs to render)."""
+        return {
+            "id": goal.id,
+            "objective": goal.objective,
+            "criteria": goal.criteria,
+            "sessionId": goal.session_id,
+            "status": goal.status,
+            "phase": goal.phase,
+            "turns": goal.turns,
+            "maxTurns": goal.max_turns,
+            "maxHours": goal.max_hours,
+            "maxCostUsd": goal.max_cost_usd,
+            "spentUsd": goal.spent_usd,
+            "rejections": goal.rejections,
+            "maxRejections": goal.max_rejections,
+            "reviewEvery": goal.review_every,
+            "inFlight": bool(goal.in_flight),
+            "note": goal.note,
+            "createdAt": goal.created_at,
+            "updatedAt": goal.updated_at,
+            "history": [
+                {
+                    "turn": entry.get("turn"),
+                    "verdict": entry.get("verdict"),
+                    "feedback": entry.get("feedback", ""),
+                }
+                for entry in (goal.history or [])[-5:]
+            ],
+        }
+
+    async def _goals_of(self, params: dict[str, Any]) -> tuple[Any, Any, str, str]:
+        repl = await self.sessions.get(params["sessionId"])
+        tree = repl.tree
+        return repl.goals, str(tree.session_id), str(tree.cwd or ""), str(params["sessionId"])
+
+    async def _goal_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        goals, _session, cwd, key = await self._goals_of(params)
+        # The ones in the session's workspace, like `/goal list` (they persist
+        # across windows and sessions; the scope is the cwd, not the session).
+        return {"sessionId": key, "goals": [self._goal_view(g) for g in goals.goals(cwd)]}
+
+    def _goal_changed(self, key: str) -> None:
+        self._emit("goals.changed", {"sessionId": key}, life=False)
+
+    async def _goal_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        goals, session_id, cwd, key = await self._goals_of(params)
+
+        def _number(name: str, cast: Any) -> Any:
+            raw = params.get(name)
+            return cast(raw) if raw not in (None, "") else None
+
+        goal = goals.create(
+            str(params.get("objective") or ""),
+            session_id,
+            cwd,
+            criteria=str(params.get("criteria") or ""),
+            max_turns=_number("maxTurns", int),
+            max_hours=_number("maxHours", float),
+            max_cost_usd=_number("maxCostUsd", float),
+            review_every=_number("reviewEvery", int),
+        )
+        self._goal_changed(key)
+        return {"goal": self._goal_view(goal)}
+
+    def _pick_goal(self, goals: Any, session_id: str, cwd: str, params: dict[str, Any]) -> Any:
+        """The goal requested by id, or without an id the session's active one
+        (same pick as `/goal`)."""
+        wanted = str(params.get("goalId") or "").strip()
+        if wanted:
+            return goals.get(wanted)
+        return goals.active(session_id) or next(
+            (g for g in reversed(goals.goals(cwd)) if not g.is_terminal), None
+        )
+
+    async def _goal_pause(self, params: dict[str, Any]) -> dict[str, Any]:
+        goals, session_id, cwd, key = await self._goals_of(params)
+        goal = self._pick_goal(goals, session_id, cwd, params)
+        if goal is None:
+            raise ValueError("there is no goal to act on")
+        self._goal_changed(key)
+        return {"goal": self._goal_view(goals.pause(goal.id) or goal)}
+
+    async def _goal_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        goals, session_id, cwd, key = await self._goals_of(params)
+        goal = self._pick_goal(goals, session_id, cwd, params)
+        if goal is None:
+            raise ValueError("there is no goal to act on")
+        self._goal_changed(key)
+        return {"goal": self._goal_view(goals.resume(goal.id, session_id) or goal)}
+
+    async def _goal_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        goals, session_id, cwd, key = await self._goals_of(params)
+        goal = self._pick_goal(goals, session_id, cwd, params)
+        if goal is None:
+            raise ValueError("there is no goal to act on")
+        self._goal_changed(key)
+        return {"goal": self._goal_view(goals.stop(goal.id) or goal)}
 
     async def _turn_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1466,6 +1599,7 @@ class Bridge:
         "theme",
         "notify_on_completion",
         "enable_mcp",
+        "max_output_tokens",
     )
     #: provider id -> config fields (key and/or base_url), in UI display order.
     #: `bedrock` has no field of its own: it uses the AWS credential chain.
@@ -1496,6 +1630,7 @@ class Bridge:
         "fireworks": {"key": "fireworks_api_key"},
         "cohere": {"key": "cohere_api_key"},
         "omniroute": {"key": "omniroute_api_key", "base_url": "omniroute_base_url"},
+        "opencode": {"key": "opencode_api_key", "base_url": "opencode_base_url"},
     }
 
     def _provider_status(self, cfg: Any) -> list[dict[str, Any]]:
@@ -1688,6 +1823,9 @@ class Bridge:
             "providers": self._provider_status(cfg),
             "hasProvider": has_configured_provider(cfg),
             "enableMcp": bool(getattr(cfg, "enable_mcp", False)),
+            # Cap on tokens per LLM call (0 = the engine default; the engine
+            # ignores it with `provider=chatgpt`).
+            "maxOutputTokens": int(getattr(cfg, "max_output_tokens", 0) or 0),
             "mcpConfigFile": str(getattr(cfg, "mcp_config_file", "")),
         }
 
@@ -1721,6 +1859,14 @@ class Bridge:
                 values[field] = value or None
                 touched.add(field)
         for field, value in values.items():
+            if field == "max_output_tokens":
+                # The engine rejects a negative cap and `0` means "no cap" (its
+                # default): normalize here so a typo cannot break the save.
+                try:
+                    value = max(int(value), 0)
+                except (TypeError, ValueError):
+                    value = 0
+                values[field] = value
             setattr(cfg, field, value)
             # Mirror into the base config: NEW sessions created in this sidecar
             # inherit the change (without this, a `session.new` after onboarding
@@ -2115,6 +2261,28 @@ class Bridge:
     }
     #: Preview limit (base64 weighs ~1.33× in the JSON).
     _MAX_IMAGE_READ = 12 * 1024 * 1024
+    #: Audio/video/PDF that `view_media` can return (engine ≥ 0.71). The cap is
+    #: larger than the image one because an audio clip or a PDF weighs more, but
+    #: still bounded: the whole file travels as base64 over JSON-RPC.
+    _MEDIA_MIME: dict[str, str] = {
+        **_IMAGE_MIME,
+        # Audio
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".opus": "audio/opus",
+        # Video
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".m4v": "video/mp4",
+        # Documents
+        ".pdf": "application/pdf",
+    }
+    _MAX_MEDIA_READ = 32 * 1024 * 1024
 
     async def _fs_read_image(self, params: dict[str, Any]) -> dict[str, Any]:
         """Read a local image as base64 to preview it in the webview.
@@ -2123,22 +2291,38 @@ class Bridge:
         (data URL in the frontend). Images only, with a size cap; a relative path
         is resolved against the workspace cwd.
         """
+        return self._read_media(params, self._IMAGE_MIME, self._MAX_IMAGE_READ, "image")
+
+    async def _fs_read_media(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Same as `fs.readImage`, but also audio, video and PDF.
+
+        This is what the `view_media` preview consumes: the agent can return any
+        media and the UI embeds it when it fits.
+        """
+        return self._read_media(params, self._MEDIA_MIME, self._MAX_MEDIA_READ, "file")
+
+    def _read_media(
+        self,
+        params: dict[str, Any],
+        mime_map: dict[str, str],
+        limit: int,
+        label: str,
+    ) -> dict[str, Any]:
         import base64
         from pathlib import Path
 
         target = Path(str(params.get("path") or "")).expanduser().resolve()
         if not target.is_file():
             raise ValueError(f"no es un archivo: {target}")
-        mime = self._IMAGE_MIME.get(target.suffix.lower())
+        mime = mime_map.get(target.suffix.lower())
         if mime is None:
             raise ValueError(
                 f"extensión no previsualizable: {target.suffix or '(sin extensión)'}"
             )
         size = target.stat().st_size
-        if size > self._MAX_IMAGE_READ:
+        if size > limit:
             raise ValueError(
-                f"imagen demasiado grande para previsualizar ({size} bytes, "
-                f"máx {self._MAX_IMAGE_READ})"
+                f"{label} too large to preview ({size} bytes, max {limit})"
             )
         data = base64.b64encode(target.read_bytes()).decode("ascii")
         return {"path": str(target), "mediaType": mime, "size": size, "base64": data}

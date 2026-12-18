@@ -13,7 +13,7 @@ import dataclasses
 from typing import Any
 from collections.abc import Callable
 
-from phoson_agent import AgentReasoningEvent
+from phoson_agent import AgentDoneEvent, AgentErrorEvent, AgentReasoningEvent
 
 from .protocol import to_jsonable
 
@@ -34,6 +34,35 @@ def _is_ui_block(block: Any) -> bool:
             "ProgressBlock",
         }
     )
+
+
+def _turn_speed(result: Any) -> dict[str, Any]:
+    """Output tokens per second of the turn, like the CLI's done line.
+
+    LLM steps only (slow tools do not drag the rate down), and only when
+    **every** timed step reports output tokens: partial usage would show an
+    unmarked, misleading measurement. When the provider reports no usage and the
+    turn had a single LLM step, it is estimated (~4 chars per token) and marked
+    as estimated; with several steps nothing is shown, because the step that
+    produced the final answer is ambiguous.
+    """
+    steps = [
+        s for s in (getattr(result, "steps", None) or [])
+        if getattr(s, "kind", None) == "llm"
+    ]
+    timed = [s for s in steps if (getattr(s, "duration_ms", 0) or 0) > 0]
+    if not timed:
+        return {"tokensPerSecond": None, "estimated": False}
+    ms = sum(int(getattr(s, "duration_ms", 0) or 0) for s in timed)
+    outputs = [
+        int(getattr(getattr(s, "usage", None), "output", 0) or 0) for s in timed
+    ]
+    if all(out > 0 for out in outputs):
+        return {"tokensPerSecond": sum(outputs) / (ms / 1000), "estimated": False}
+    text = getattr(result, "final_content", "") or ""
+    if len(steps) == 1 and text:
+        return {"tokensPerSecond": (len(text) / 4) / (ms / 1000), "estimated": True}
+    return {"tokensPerSecond": None, "estimated": False}
 
 
 class GuiSink:
@@ -84,6 +113,15 @@ class GuiSink:
             token = getattr(event, "content", None)
             if token:
                 self._reasoning.append(token)
+        elif isinstance(event, AgentDoneEvent):
+            # Generation speed of the turn (same math as the CLI's done line):
+            # output tokens over LLM time, tools excluded.
+            self._notify("session.turn.metrics", _turn_speed(event.result))
+        elif isinstance(event, AgentErrorEvent):
+            # A failed turn leaves no figure to show.
+            self._notify(
+                "session.turn.metrics", {"tokensPerSecond": None, "estimated": False}
+            )
         self._notify("agent.event", {"event": to_jsonable(event)})
 
     def flush_line(self) -> None:
