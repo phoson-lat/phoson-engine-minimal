@@ -45,6 +45,7 @@ from phoson_cli.session_utils import (
     find_wake_plugins,
     engine_masked_count,
     engine_visible_tools,
+    normalize_openui_catalog,
 )
 
 from . import extras as _extras
@@ -228,6 +229,10 @@ class SessionManager:
         # Sessions created but not yet built (lazy): `create` is cheap and
         # `get` pays for the `PhosonRepl` the first time someone needs it.
         self._pending: dict[str, tuple[Any, Any, Any]] = {}
+        # OpenUI catalog announced in `initialize`: used by desktop sessions
+        # created without their own (e.g. the default session, or the one
+        # `ensure_any` recreates after the front-end closes them all).
+        self._default_openui_catalog: str | None = None
         # In-progress builds, shared among the RPCs awaiting them.
         self._building: dict[str, asyncio.Task[PhosonRepl]] = {}
         self._confirmations: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -241,6 +246,7 @@ class SessionManager:
         peer_name: str = "",
         peer_team: str = "default",
         surface: str = "cli",
+        openui_catalog: str | None = None,
     ) -> str:
         """Reserve a session. Does NOT build the ``PhosonRepl`` (≈1.7 s).
 
@@ -260,6 +266,11 @@ class SessionManager:
         config.peer_name = peer_name
         config.peer_team = peer_team
         config.surface = surface if surface in ("desktop", "cli") else "cli"
+        # Catalog of the OpenUI components this client renders (validated and
+        # capped; None falls back to the built-in list in the system prompt).
+        config.openui_catalog = normalize_openui_catalog(openui_catalog) or (
+            self._default_openui_catalog if config.surface == "desktop" else None
+        )
         sink = GuiSink(key, self._emit)
         confirmation = GuiConfirmation(key, self.request_user)
         # The sink can read the live title from the tree (`on_session_title` hook).
@@ -471,6 +482,22 @@ class SessionManager:
         return [cfg for cfg, _sink, _confirm in self._pending.values()] + [
             repl.config for repl in self._repls.values()
         ]
+
+    def set_default_openui_catalog(self, catalog: object) -> None:
+        """Remember the client's OpenUI catalog and apply it where missing.
+
+        The default session is created when the sidecar starts, before the
+        front-end says anything, so ``initialize`` is the first chance to hand
+        it the catalog. Sessions that already have one keep it.
+        """
+        normalized = normalize_openui_catalog(catalog)
+        if normalized is None:
+            return
+        self._default_openui_catalog = normalized
+        for key in [*self._pending, *self._repls]:
+            config = self.config_for(key)
+            if config.surface == "desktop" and not config.openui_catalog:
+                config.openui_catalog = normalized
 
     def config_for(self, key: str) -> PhosonConfig:
         """A session's live config WITHOUT building its engine.
@@ -1002,7 +1029,10 @@ class Bridge:
         }
 
     # ── RPC methods ───────────────────────────────────────────────────────
-    async def _initialize(self, _params: dict[str, Any]) -> dict[str, Any]:
+    async def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        # The client's OpenUI catalog first, so the default session (created at
+        # startup, before any `session.new`) also gets it.
+        self.sessions.set_default_openui_catalog(params.get("openuiCatalog"))
         # Recover the default session if the front-end closed it.
         self._default_session = self.sessions.ensure_any()
         # First-run gate, mirroring the CLI startup (`phoson-cli --setup`, see
@@ -1068,7 +1098,12 @@ class Bridge:
     async def _session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
         surface = str(params.get("surface") or "cli").strip().lower()
-        key = self.sessions.create(peer_name, peer_team, surface=surface)
+        key = self.sessions.create(
+            peer_name,
+            peer_team,
+            surface=surface,
+            openui_catalog=params.get("openuiCatalog"),
+        )
         # The process cwd is the sidecar's workspace (one per project).
         # Metrics are sent right away (zeroed, without building the engine): the
         # composer's model chip comes from them, and without this a new session
@@ -1260,7 +1295,12 @@ class Bridge:
     async def _session_open(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
         surface = str(params.get("surface") or "cli").strip().lower()
-        key = self.sessions.create(peer_name, peer_team, surface=surface)
+        key = self.sessions.create(
+            peer_name,
+            peer_team,
+            surface=surface,
+            openui_catalog=params.get("openuiCatalog"),
+        )
         repl = await self.sessions.get(key)
         ok = await repl.load_session(params["id"])
         if not ok:
