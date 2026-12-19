@@ -45,6 +45,7 @@ from phoson_cli.session_utils import (
     find_wake_plugins,
     engine_masked_count,
     engine_visible_tools,
+    normalize_openui_catalog,
 )
 
 from . import extras as _extras
@@ -241,6 +242,7 @@ class SessionManager:
         peer_name: str = "",
         peer_team: str = "default",
         surface: str = "cli",
+        openui_catalog: str | None = None,
     ) -> str:
         """Reserve a session. Does NOT build the ``PhosonRepl`` (≈1.7 s).
 
@@ -260,6 +262,9 @@ class SessionManager:
         config.peer_name = peer_name
         config.peer_team = peer_team
         config.surface = surface if surface in ("desktop", "cli") else "cli"
+        # Catalog of the OpenUI components this client renders (validated and
+        # capped; None falls back to the built-in list in the system prompt).
+        config.openui_catalog = normalize_openui_catalog(openui_catalog)
         sink = GuiSink(key, self._emit)
         confirmation = GuiConfirmation(key, self.request_user)
         # The sink can read the live title from the tree (`on_session_title` hook).
@@ -1068,7 +1073,12 @@ class Bridge:
     async def _session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
         surface = str(params.get("surface") or "cli").strip().lower()
-        key = self.sessions.create(peer_name, peer_team, surface=surface)
+        key = self.sessions.create(
+            peer_name,
+            peer_team,
+            surface=surface,
+            openui_catalog=params.get("openuiCatalog"),
+        )
         # The process cwd is the sidecar's workspace (one per project).
         # Metrics are sent right away (zeroed, without building the engine): the
         # composer's model chip comes from them, and without this a new session
@@ -1260,7 +1270,12 @@ class Bridge:
     async def _session_open(self, params: dict[str, Any]) -> dict[str, Any]:
         peer_name, peer_team = _peer_identity(params)
         surface = str(params.get("surface") or "cli").strip().lower()
-        key = self.sessions.create(peer_name, peer_team, surface=surface)
+        key = self.sessions.create(
+            peer_name,
+            peer_team,
+            surface=surface,
+            openui_catalog=params.get("openuiCatalog"),
+        )
         repl = await self.sessions.get(key)
         ok = await repl.load_session(params["id"])
         if not ok:

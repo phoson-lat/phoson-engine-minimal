@@ -27,6 +27,20 @@ async def test_named_session_config_does_not_touch_base() -> None:
     await manager.close(key)
 
 
+async def test_session_keeps_the_client_openui_catalog() -> None:
+    base = PhosonConfig(
+        provider="ollama", model="test", sessions_dir=Path(tempfile.mkdtemp())
+    )
+    manager = SessionManager(base, lambda *_args, **_kwargs: None)
+    key = manager.create(surface="desktop", openui_catalog="  - `Stat(label)`  ")
+    bad = manager.create(surface="desktop", openui_catalog=["not", "text"])
+    assert manager.config_for(key).openui_catalog == "- `Stat(label)`"
+    assert manager.config_for(bad).openui_catalog is None
+    assert base.openui_catalog is None
+    await manager.close(key)
+    await manager.close(bad)
+
+
 def test_peer_identity_is_normalized() -> None:
     assert _peer_identity(
         {"peerName": " Backend-Agent ", "peerTeam": " Platform "}
