@@ -59,6 +59,22 @@ async def test_initialize_catalog_reaches_the_default_session() -> None:
         await manager.close(key)
 
 
+async def test_initialize_catalog_reaches_a_session_still_building() -> None:
+    base = PhosonConfig(
+        provider="ollama", model="test", sessions_dir=Path(tempfile.mkdtemp())
+    )
+    manager = SessionManager(base, lambda *_args, **_kwargs: None)
+    key = manager.create(surface="desktop")
+    # Simulates the warm-up window of `_get`: out of `_pending`, not yet built.
+    parts = manager._pending.pop(key)
+    manager._building_configs[key] = parts[0]
+    manager.set_default_openui_catalog("- `Stat(label)`")
+    assert parts[0].openui_catalog == "- `Stat(label)`"
+    manager._building_configs.pop(key)
+    manager._pending[key] = parts
+    await manager.close(key)
+
+
 def test_peer_identity_is_normalized() -> None:
     assert _peer_identity(
         {"peerName": " Backend-Agent ", "peerTeam": " Platform "}

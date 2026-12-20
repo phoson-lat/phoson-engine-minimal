@@ -235,6 +235,9 @@ class SessionManager:
         self._default_openui_catalog: str | None = None
         # In-progress builds, shared among the RPCs awaiting them.
         self._building: dict[str, asyncio.Task[PhosonRepl]] = {}
+        # Config of each session while it builds: it left `_pending` and is not
+        # in `_repls` yet, but must still receive late settings (OpenUI catalog).
+        self._building_configs: dict[str, PhosonConfig] = {}
         self._confirmations: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # Set by the `Bridge`: called (synchronously) when an autonomous turn
         # finishes, to refresh the session metrics.
@@ -331,7 +334,9 @@ class SessionManager:
                 raise
             finally:
                 self._building.pop(key, None)
+                self._building_configs.pop(key, None)
 
+        self._building_configs[key] = parts[0]
         task = asyncio.create_task(_run())
         self._building[key] = task
         return await task
@@ -494,8 +499,12 @@ class SessionManager:
         if normalized is None:
             return
         self._default_openui_catalog = normalized
-        for key in [*self._pending, *self._repls]:
-            config = self.config_for(key)
+        # Pending, building (e.g. the default session warming up) and built.
+        configs = [
+            *(self.config_for(key) for key in [*self._pending, *self._repls]),
+            *self._building_configs.values(),
+        ]
+        for config in configs:
             if config.surface == "desktop" and not config.openui_catalog:
                 config.openui_catalog = normalized
 
