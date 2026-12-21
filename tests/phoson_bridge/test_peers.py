@@ -27,6 +27,54 @@ async def test_named_session_config_does_not_touch_base() -> None:
     await manager.close(key)
 
 
+async def test_session_keeps_the_client_openui_catalog() -> None:
+    base = PhosonConfig(
+        provider="ollama", model="test", sessions_dir=Path(tempfile.mkdtemp())
+    )
+    manager = SessionManager(base, lambda *_args, **_kwargs: None)
+    key = manager.create(surface="desktop", openui_catalog="  - `Stat(label)`  ")
+    bad = manager.create(surface="desktop", openui_catalog=["not", "text"])
+    assert manager.config_for(key).openui_catalog == "- `Stat(label)`"
+    assert manager.config_for(bad).openui_catalog is None
+    assert base.openui_catalog is None
+    await manager.close(key)
+    await manager.close(bad)
+
+
+async def test_initialize_catalog_reaches_the_default_session() -> None:
+    base = PhosonConfig(
+        provider="ollama", model="test", sessions_dir=Path(tempfile.mkdtemp())
+    )
+    manager = SessionManager(base, lambda *_args, **_kwargs: None)
+    default = manager.create(surface="desktop")
+    own = manager.create(surface="desktop", openui_catalog="- `Own()`")
+    cli = manager.create(surface="cli")
+    manager.set_default_openui_catalog(" - `Stat(label)` ")
+    later = manager.create(surface="desktop")
+    assert manager.config_for(default).openui_catalog == "- `Stat(label)`"
+    assert manager.config_for(own).openui_catalog == "- `Own()`"
+    assert manager.config_for(cli).openui_catalog is None
+    assert manager.config_for(later).openui_catalog == "- `Stat(label)`"
+    for key in (default, own, cli, later):
+        await manager.close(key)
+
+
+async def test_initialize_catalog_reaches_a_session_still_building() -> None:
+    base = PhosonConfig(
+        provider="ollama", model="test", sessions_dir=Path(tempfile.mkdtemp())
+    )
+    manager = SessionManager(base, lambda *_args, **_kwargs: None)
+    key = manager.create(surface="desktop")
+    # Simulates the warm-up window of `_get`: out of `_pending`, not yet built.
+    parts = manager._pending.pop(key)
+    manager._building_configs[key] = parts[0]
+    manager.set_default_openui_catalog("- `Stat(label)`")
+    assert parts[0].openui_catalog == "- `Stat(label)`"
+    manager._building_configs.pop(key)
+    manager._pending[key] = parts
+    await manager.close(key)
+
+
 def test_peer_identity_is_normalized() -> None:
     assert _peer_identity(
         {"peerName": " Backend-Agent ", "peerTeam": " Platform "}

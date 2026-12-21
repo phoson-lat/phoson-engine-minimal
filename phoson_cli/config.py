@@ -248,6 +248,9 @@ class PhosonConfig:
     peer_team: str = "default"
     # Runtime surface hosting the session: "cli" (default) or "desktop".
     surface: str = "cli"
+    # OpenUI component catalog sent by the desktop client (session.new/open);
+    # None = use the built-in list. Only read when surface == "desktop".
+    openui_catalog: str | None = None
     peers_data_dir: Path = Path("~/.phoson/peers/").expanduser()
     peers_max_hops: int = 4
     # Official SSH plugin (#169): run commands and move files on remote hosts

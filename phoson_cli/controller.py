@@ -1448,6 +1448,7 @@ class SessionController:
                 # session has made one; before that, a live read is fine.
                 env_block=self._cached_env_block(target),
                 surface=getattr(self.config, "surface", "cli"),
+                openui_catalog=getattr(self.config, "openui_catalog", None),
             ),
             tools=self.summarizer.tool_definitions,
         )
@@ -1668,6 +1669,7 @@ class SessionController:
                     env_block=await self._session_env_block(),
                     project=Path(self._session_cwd()),
                     surface=getattr(self.config, "surface", "cli"),
+                    openui_catalog=getattr(self.config, "openui_catalog", None),
                 ),
                 # Stable per-conversation key: OpenRouter uses it for sticky
                 # routing so the upstream prompt cache stays warm (G2 / #69).
@@ -2057,6 +2059,7 @@ class SessionController:
             engine_prompt_tools(self.engine),
             project=Path(self._session_cwd()),
             surface=getattr(self.config, "surface", "cli"),
+            openui_catalog=getattr(self.config, "openui_catalog", None),
         )
 
     def _reset_session(self) -> None:
